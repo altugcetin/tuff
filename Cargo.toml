@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.91"
 description = "Version control for Minecraft worlds"
 repository = "https://github.com/altugcetin/tuff"
+license-file = "LICENSE.md"
 publish = false
 
 [dependencies]

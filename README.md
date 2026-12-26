@@ -215,3 +215,9 @@ TUFF_CORPUS=/path/to/worlds cargo test --release --test corpus -- --ignored
 ```
 
 The second one reads every region file below a folder, packs it, unpacks it and compares.
+
+## License
+
+[PolyForm Shield 1.0.0](LICENSE.md). You can run tuff on your own servers, also when they make
+money, and you can change and share it. You cannot use it to offer something that competes with
+tuff.
