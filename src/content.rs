@@ -5,16 +5,16 @@ use anyhow::{Context, Result, bail};
 use crate::gzip;
 use crate::id::Id;
 use crate::region::Region;
-use crate::region::group::{self, GROUPS};
+use crate::region::group::{self, SLOTS};
 use crate::store::Store;
 use crate::tree::{Node, Packing};
 
 pub fn region(
     store: &Store,
-    groups: &[Option<Id>; GROUPS],
+    groups: &[Option<Id>],
     wanted: impl Fn(usize) -> bool,
 ) -> Result<Region> {
-    let mut region = Region::new();
+    let mut region = Region::sized(groups.len() * SLOTS);
     for (index, id) in groups
         .iter()
         .enumerate()

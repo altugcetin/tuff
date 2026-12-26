@@ -136,7 +136,7 @@ fn killed_commands_leave_a_sound_repository() {
     let out = tempfile::tempdir().unwrap();
     server.tuff(&["restore", "HEAD", "--to", out.path().to_str().unwrap()]);
     let back = fs::read(out.path().join("world/region/r.0.0.b_linear")).unwrap();
-    assert!(same(&Format::BLinear.decode(&back).unwrap().1, &world));
+    assert!(same(&Format::Linear.decode(&back).unwrap().1, &world));
     server.tuff(&["gc", "--full"]);
     let left = files(&server.path(".tuff/tmp"));
     assert!(left.is_empty(), "{:?}", left.keys());

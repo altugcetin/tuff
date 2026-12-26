@@ -18,7 +18,7 @@ use crate::codec::Shape;
 use crate::config::Ignore;
 use crate::gzip;
 use crate::id::{Id, IdMap};
-use crate::region::group::{self, GROUPS};
+use crate::region::group::{self, SLOTS};
 use crate::region::{Container, Format, Region};
 use crate::repo::{DIR, Repo};
 use crate::snapshot::Snapshot;
@@ -28,7 +28,6 @@ use crate::tree::{Entry, Meta, Node, Packing, Piece, Tree};
 const TICK: Duration = Duration::from_millis(100);
 const SETTLE: i64 = 2_000_000_000;
 const ATTEMPTS: u32 = 8;
-const ANVIL_HEADER: usize = 8192;
 const SMALL: usize = 64 << 10;
 const GZIP_LIMIT: u64 = 16 << 20;
 const READ_AHEAD: usize = 4 * cdc::MAX;
@@ -318,13 +317,14 @@ impl Scanner<'_> {
             others.find_map(|other| old?.find(Path::new(name).with_extension(other).as_os_str()))
         });
         let bases = match relative.map(|entry| &entry.node) {
-            Some(Node::Region { groups, .. }) => **groups,
-            _ => [None; GROUPS],
+            Some(Node::Region { groups, .. }) => groups,
+            _ => &[][..],
         };
-        let mut groups = Box::new([None; GROUPS]);
+        let mut groups = vec![None; region.len() / SLOTS].into_boxed_slice();
         for (index, group) in groups.iter_mut().enumerate() {
             if let Some(raw) = group::pack(&region, index) {
-                *group = Some(self.put(&raw, Shape::Group, bases[index])?);
+                let base = bases.get(index).copied().flatten();
+                *group = Some(self.put(&raw, Shape::Group, base)?);
             }
         }
         let node = Node::Region {
@@ -477,7 +477,7 @@ fn read_region(path: &Path, format: Format) -> Result<(Metadata, Result<(Contain
         let stat = file.metadata().map_err(Unreadable)?;
         let mut data = Vec::with_capacity(stat.len() as usize + 1);
         file.read_to_end(&mut data).map_err(Unreadable)?;
-        if format == Format::Anvil && header_moved(&file, &data)? {
+        if header_moved(&file, &data, format.header())? {
             continue;
         }
         let decoded = format.decode(&data);
@@ -489,8 +489,8 @@ fn read_region(path: &Path, format: Format) -> Result<(Metadata, Result<(Contain
     Err(Unreadable(error).into())
 }
 
-fn header_moved(file: &File, data: &[u8]) -> Result<bool> {
-    let mut header = vec![0; data.len().min(ANVIL_HEADER)];
+fn header_moved(file: &File, data: &[u8], len: usize) -> Result<bool> {
+    let mut header = vec![0; data.len().min(len)];
     match file.read_exact_at(&mut header, 0) {
         Ok(()) => Ok(header != data[..header.len()]),
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(true),

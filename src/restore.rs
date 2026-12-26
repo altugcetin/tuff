@@ -14,7 +14,8 @@ use crate::config::Ignore;
 use crate::content;
 use crate::fsutil::{remove_if_exists, write_atomic};
 use crate::id::Id;
-use crate::region::{CHUNKS, Container, Format, Region};
+use crate::region::group::SLOTS;
+use crate::region::{CHUNKS, Container, Position, Region};
 use crate::repo::{DIR, Repo};
 use crate::tree::{Entry, Meta, Node, Tree};
 
@@ -272,37 +273,36 @@ impl Area {
         })
     }
 
-    fn contains(&self, x: i64, z: i64) -> bool {
+    fn contains(&self, (x, z): (i64, i64)) -> bool {
         (i64::from(self.from.0)..=i64::from(self.to.0)).contains(&x)
             && (i64::from(self.from.1)..=i64::from(self.to.1)).contains(&z)
     }
 
-    fn within(&self, name: &OsStr) -> Vec<usize> {
-        let Some((x, z)) = position(name) else {
+    fn within(&self, name: &OsStr, len: usize) -> Vec<usize> {
+        let Some(position) = Position::of(name) else {
             return Vec::new();
         };
-        let inside = |index: &usize| {
-            let x = i64::from(x) * 32 + (index % 32) as i64;
-            let z = i64::from(z) * 32 + (index / 32) as i64;
-            self.contains(x, z)
-        };
-        (0..CHUNKS).filter(inside).collect()
+        let inside = |index: &usize| self.contains(position.chunk(*index));
+        (0..len).filter(inside).collect()
     }
 
-    fn holds_external(&self, name: &OsStr) -> bool {
-        let parse = || {
-            let name = name.to_str()?.strip_prefix("c.")?;
-            let (x, z) = name.strip_suffix(".mcc")?.split_once('.')?;
-            Some(self.contains(x.parse().ok()?, z.parse().ok()?))
-        };
-        parse().unwrap_or(false)
+    fn holds_external(&self, path: &Path) -> bool {
+        external(path).is_some_and(|chunk| self.contains(chunk))
     }
 }
 
-pub fn position(name: &OsStr) -> Option<(i32, i32)> {
-    Format::of(name)?;
-    let mut parts = name.to_str()?.strip_prefix("r.")?.split('.');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+fn external(path: &Path) -> Option<(i64, i64)> {
+    let name = path.file_name()?.to_str()?;
+    let place = if let Some(name) = name.strip_suffix(".mcc") {
+        name.strip_prefix("c.")?
+    } else if let Some(name) = name.strip_suffix(".sfe") {
+        name.rsplit_once('-')?.0
+    } else {
+        let region = path.parent()?.file_name()?.to_str()?.strip_suffix(".ext")?;
+        return Some(Position::of(region.as_ref())?.chunk(name.parse().ok()?));
+    };
+    let (x, z) = place.split_once('.')?;
+    Some((x.parse().ok()?, z.parse().ok()?))
 }
 
 pub fn restore_area(
@@ -337,8 +337,7 @@ pub fn restore_area(
             .try_reduce(|| 0, |a, b| Ok(a + b));
     }
 
-    let name = path.file_name().unwrap_or_default();
-    if area.holds_external(name) {
+    if area.holds_external(path) {
         let full = root.join(path);
         match &target {
             Some(entry) => {
@@ -352,7 +351,12 @@ pub fn restore_area(
         }
         return Ok(0);
     }
-    let wanted = area.within(name);
+    let name = path.file_name().unwrap_or_default();
+    let len = |entry: &Option<Entry>| match entry.as_ref().map(|entry| &entry.node) {
+        Some(Node::Region { groups, .. }) => groups.len() * SLOTS,
+        _ => CHUNKS,
+    };
+    let wanted = area.within(name, len(&target).max(len(&current)));
     if wanted.is_empty() {
         return Ok(0);
     }
@@ -460,20 +464,28 @@ mod tests {
     #[test]
     fn areas_pick_chunks_of_a_region() {
         let area = Area::chunks("-1,-1..0,0").unwrap();
-        assert_eq!(area.within("r.0.0.mca".as_ref()), [0]);
-        assert_eq!(area.within("r.-1.-1.b_linear".as_ref()), [1023]);
-        assert_eq!(area.within("r.-1.0.linear".as_ref()), [31]);
-        assert!(area.within("r.5.5.mca".as_ref()).is_empty());
-        assert!(area.within("level.dat".as_ref()).is_empty());
+        assert_eq!(area.within("r.0.0.mca".as_ref(), CHUNKS), [0]);
+        assert_eq!(area.within("r.-1.-1.b_linear".as_ref(), CHUNKS), [1023]);
+        assert_eq!(area.within("r.-1.0.linear".as_ref(), CHUNKS), [31]);
+        assert_eq!(area.within("0.0.sf".as_ref(), 3 * CHUNKS), [0, 1024, 2048]);
+        let cubes = area.within("0.7.0.3dr".as_ref(), 4 * CHUNKS);
+        assert!(cubes.into_iter().eq((0..256).step_by(16)));
+        assert!(area.within("r.5.5.mca".as_ref(), CHUNKS).is_empty());
+        assert!(area.within("level.dat".as_ref(), CHUNKS).is_empty());
         for (name, held) in [
             ("c.-1.0.mcc", true),
             ("c.1.0.mcc", false),
             ("c.0.mcc", false),
+            ("-1.0-2.sfe", true),
+            ("0.1-0.sfe", false),
+            ("region2d/0.0.2dr.ext/0", true),
+            ("region2d/0.0.2dr.ext/1", false),
+            ("region3d/-1.4.-1.3dr.ext/4095", true),
         ] {
             assert_eq!(area.holds_external(name.as_ref()), held);
         }
         assert_eq!(
-            area.within("r.2147483647.0.mca".as_ref()),
+            area.within("r.2147483647.0.mca".as_ref(), CHUNKS),
             Vec::<usize>::new()
         );
     }

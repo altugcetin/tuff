@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use tuff::region::group::{self, GROUPS};
+use tuff::region::group::{self, SLOTS};
 use tuff::region::{Format, Region};
 
 fn regions(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -40,8 +40,8 @@ fn real_regions_round_trip() {
                     let (container, region) = format
                         .decode(&data)
                         .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
-                    let mut grouped = Region::new();
-                    for index in 0..GROUPS {
+                    let mut grouped = Region::sized(region.len());
+                    for index in 0..region.len() / SLOTS {
                         if let Some(raw) = group::pack(&region, index) {
                             group::unpack(Arc::new(raw), index, &mut grouped).unwrap();
                         }

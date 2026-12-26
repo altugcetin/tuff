@@ -1,8 +1,12 @@
 mod anvil;
 mod blinear;
+mod cubic;
 pub mod group;
 mod linear;
 mod lz4block;
+mod pump;
+mod scheme;
+mod sector;
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -14,33 +18,90 @@ use crate::wire::{Put, Reader};
 
 pub const CHUNKS: usize = 1024;
 
+const COLUMNS: usize = 32 * 32;
+const CUBES: usize = 16 * 16 * 16;
+
 const MAX_RAW: usize = 1 << 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Anvil,
     Linear,
-    BLinear,
+    Pump,
+    Sector,
+    Columns,
+    Cubes,
 }
 
 impl Format {
-    pub const EXTENSIONS: [&str; 4] = ["mca", "mcr", "linear", "b_linear"];
+    pub const EXTENSIONS: [&str; 9] = [
+        "mca", "mcr", "linear", "b_linear", "o_linear", "pump", "sf", "2dr", "3dr",
+    ];
 
     pub fn of(name: impl AsRef<OsStr>) -> Option<Self> {
         match Path::new(name.as_ref()).extension()?.to_str()? {
             "mca" | "mcr" => Some(Self::Anvil),
-            "linear" => Some(Self::Linear),
-            "b_linear" => Some(Self::BLinear),
+            "linear" | "b_linear" | "o_linear" => Some(Self::Linear),
+            "pump" => Some(Self::Pump),
+            "sf" => Some(Self::Sector),
+            "2dr" => Some(Self::Columns),
+            "3dr" => Some(Self::Cubes),
             _ => None,
+        }
+    }
+
+    pub fn header(self) -> usize {
+        match self {
+            Self::Anvil => anvil::HEADER,
+            Self::Linear => 0,
+            Self::Pump => pump::HEADER,
+            Self::Sector => sector::HEADER,
+            Self::Columns => COLUMNS * 4,
+            Self::Cubes => CUBES * 4,
         }
     }
 
     pub fn decode(self, data: &[u8]) -> Result<(Container, Region)> {
         match self {
             Self::Anvil => Ok((Container::Anvil, anvil::decode(data)?)),
+            Self::Linear if blinear::starts(data) => blinear::decode(data),
             Self::Linear => linear::decode(data),
-            Self::BLinear => blinear::decode(data),
+            Self::Pump => pump::decode(data),
+            Self::Sector => Ok((Container::Sector, sector::decode(data)?)),
+            Self::Columns => Ok((Container::Cubic, cubic::decode(data, COLUMNS)?)),
+            Self::Cubes => Ok((Container::Cubic, cubic::decode(data, CUBES)?)),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    format: Format,
+    x: i64,
+    z: i64,
+}
+
+impl Position {
+    pub fn of(name: &OsStr) -> Option<Self> {
+        let format = Format::of(name)?;
+        let name = Path::new(name).file_stem()?.to_str()?;
+        let mut parts = name.strip_prefix("r.").unwrap_or(name).split('.');
+        let mut next = || parts.next()?.parse::<i32>().ok().map(i64::from);
+        let x = next()?;
+        if format == Format::Cubes {
+            next()?;
+        }
+        let z = next()?;
+        parts.next().is_none().then_some(Self { format, x, z })
+    }
+
+    pub fn chunk(&self, index: usize) -> (i64, i64) {
+        let (side, x, z) = match self.format {
+            Format::Columns => (32, index / 32, index % 32),
+            Format::Cubes => (16, index / 256, index % 16),
+            _ => (32, index % 32, index % CHUNKS / 32),
+        };
+        (self.x * side + x as i64, self.z * side + z as i64)
     }
 }
 
@@ -62,6 +123,15 @@ pub enum Container {
     BLinear {
         level: u8,
     },
+    BLinearV2 {
+        level: u8,
+        newest: u64,
+    },
+    Pump {
+        position: [u8; 8],
+    },
+    Sector,
+    Cubic,
 }
 
 impl Container {
@@ -81,6 +151,10 @@ impl Container {
                 features,
             } => linear::encode_v2(region, *level, *newest, *grid, position, features),
             Self::BLinear { level } => blinear::encode(region, *level),
+            Self::BLinearV2 { level, newest } => blinear::encode_whole(region, *level, *newest),
+            Self::Pump { position } => pump::encode(region, position),
+            Self::Sector => sector::encode(region),
+            Self::Cubic => cubic::encode(region),
         }
     }
 
@@ -91,6 +165,10 @@ impl Container {
                 | (Self::LinearV1 { .. }, Self::LinearV1 { .. })
                 | (Self::LinearV2 { .. }, Self::LinearV2 { .. })
                 | (Self::BLinear { .. }, Self::BLinear { .. })
+                | (Self::BLinearV2 { .. }, Self::BLinearV2 { .. })
+                | (Self::Pump { .. }, Self::Pump { .. })
+                | (Self::Sector, Self::Sector)
+                | (Self::Cubic, Self::Cubic)
         )
     }
 
@@ -118,6 +196,16 @@ impl Container {
                 out.put_bytes(features);
             }
             Self::BLinear { level } => out.put(&[3, *level]),
+            Self::BLinearV2 { level, newest } => {
+                out.put(&[4, *level]);
+                out.put_u64(*newest);
+            }
+            Self::Pump { position } => {
+                out.put_u8(5);
+                out.put(position);
+            }
+            Self::Sector => out.put_u8(6),
+            Self::Cubic => out.put_u8(7),
         }
     }
 
@@ -139,6 +227,15 @@ impl Container {
             3 => Self::BLinear {
                 level: reader.u8()?,
             },
+            4 => Self::BLinearV2 {
+                level: reader.u8()?,
+                newest: reader.u64()?,
+            },
+            5 => Self::Pump {
+                position: reader.array()?,
+            },
+            6 => Self::Sector,
+            7 => Self::Cubic,
             other => bail!("unknown region container {other}"),
         })
     }
@@ -173,14 +270,26 @@ impl Default for Region {
 
 impl Region {
     pub fn new() -> Self {
+        Self::sized(CHUNKS)
+    }
+
+    pub fn sized(len: usize) -> Self {
         Self {
             buffers: Vec::new(),
-            slots: vec![None; CHUNKS],
+            slots: vec![None; len],
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
     pub fn chunk(&self, index: usize) -> Option<Chunk<'_>> {
-        self.slots[index].as_ref().map(|slot| Chunk {
+        self.slots.get(index)?.as_ref().map(|slot| Chunk {
             stamp: slot.stamp,
             scheme: slot.scheme,
             data: &self.buffers[slot.buffer][slot.start..slot.end],
@@ -188,7 +297,7 @@ impl Region {
     }
 
     pub fn chunks(&self) -> impl Iterator<Item = (usize, Chunk<'_>)> {
-        (0..CHUNKS).filter_map(|index| Some((index, self.chunk(index)?)))
+        (0..self.len()).filter_map(|index| Some((index, self.chunk(index)?)))
     }
 
     pub fn insert(&mut self, index: usize, stamp: u64, scheme: u8, data: Vec<u8>) {
@@ -198,7 +307,9 @@ impl Region {
     }
 
     pub fn remove(&mut self, index: usize) {
-        self.slots[index] = None;
+        if let Some(slot) = self.slots.get_mut(index) {
+            *slot = None;
+        }
     }
 
     fn point(
@@ -209,6 +320,10 @@ impl Region {
         buffer: usize,
         at: std::ops::Range<usize>,
     ) {
+        if index >= self.slots.len() {
+            self.slots
+                .resize((index + 1).next_multiple_of(CHUNKS), None);
+        }
         self.slots[index] = Some(Slot {
             stamp,
             scheme,
@@ -278,7 +393,8 @@ pub(crate) mod testing {
     }
 
     pub fn assert_same(a: &Region, b: &Region) {
-        for index in 0..CHUNKS {
+        assert_eq!(a.len(), b.len());
+        for index in 0..a.len() {
             assert!(a.chunk(index) == b.chunk(index), "chunk {index} differs");
         }
     }
@@ -292,9 +408,32 @@ mod tests {
     fn formats_are_told_apart_by_name() {
         assert_eq!(Format::of("r.0.0.mca"), Some(Format::Anvil));
         assert_eq!(Format::of("r.-1.2.linear"), Some(Format::Linear));
-        assert_eq!(Format::of("r.-1.2.b_linear"), Some(Format::BLinear));
+        assert_eq!(Format::of("r.-1.2.b_linear"), Some(Format::Linear));
+        assert_eq!(Format::of("r.-1.2.o_linear"), Some(Format::Linear));
+        assert_eq!(Format::of("0.-1.3.3dr"), Some(Format::Cubes));
         assert_eq!(Format::of("r.0.0.b_linear.swp"), None);
         assert_eq!(Format::of("level.dat"), None);
+    }
+
+    #[test]
+    fn the_magic_decides_between_linear_formats() {
+        let region = testing::sample(&[0]);
+        let container = Container::BLinear { level: 1 };
+        let file = container.encode(&region).unwrap();
+        assert_eq!(Format::Linear.decode(&file).unwrap().0, container);
+    }
+
+    #[test]
+    fn chunks_know_their_place() {
+        let chunk = |name: &str, index| Position::of(name.as_ref()).unwrap().chunk(index);
+        assert_eq!(chunk("r.1.-1.mca", 33), (33, -31));
+        assert_eq!(chunk("r.0.0.b_linear", 1023), (31, 31));
+        assert_eq!(chunk("-2.3.sf", 2 * CHUNKS + 34), (-62, 97));
+        assert_eq!(chunk("-1.2.2dr", 33), (-31, 65));
+        assert_eq!(chunk("-1.9.1.3dr", 0x2b7), (-14, 23));
+        for name in ["r.0.mca", "r.0.0.0.mca", "r.a.b.mca", "0.0.3dr", "x.mca"] {
+            assert_eq!(Position::of(name.as_ref()), None, "{name}");
+        }
     }
 
     #[test]
@@ -314,6 +453,13 @@ mod tests {
                 features: b"\x04tick\x00\x00\x00\x01".to_vec(),
             },
             Container::BLinear { level: 22 },
+            Container::BLinearV2 {
+                level: 3,
+                newest: 1,
+            },
+            Container::Pump { position: [9; 8] },
+            Container::Sector,
+            Container::Cubic,
         ];
         for container in all {
             let mut out = Vec::new();

@@ -25,7 +25,8 @@ const fn order() -> [u16; CHUNKS] {
 }
 
 pub fn chunk_index(group: usize, slot: usize) -> usize {
-    ORDER[group * SLOTS + slot].into()
+    let layer = group / GROUPS * CHUNKS;
+    layer + usize::from(ORDER[group % GROUPS * SLOTS + slot])
 }
 
 pub fn pack(region: &Region, group: usize) -> Option<Vec<u8>> {

@@ -1,12 +1,14 @@
+use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use xxhash_rust::xxh32::xxh32;
 
-use super::{CHUNKS, Container, MAX_RAW, Region, level};
+use super::{CHUNKS, Container, MAX_RAW, Region, level, unzstd};
 use crate::wire::{Put, Reader};
 
 const MAGIC: u64 = -0x2008_1225_0269_i64 as u64;
+const WHOLE: u8 = 2;
 const VERSION: u8 = 3;
 const SEED: u32 = 0x0721;
 const BUCKETS: usize = 16;
@@ -15,11 +17,33 @@ const TABLE: usize = 14;
 const HEADER: usize = TABLE + BUCKETS * 8;
 const META: usize = 16;
 
+pub fn starts(data: &[u8]) -> bool {
+    data.starts_with(&MAGIC.to_be_bytes())
+}
+
 pub fn decode(data: &[u8]) -> Result<(Container, Region)> {
-    let mut header = Reader::new(data);
-    ensure!(header.u64()? == MAGIC, "not a b_linear file");
-    let version = header.u8()?;
-    ensure!(version == VERSION, "b_linear version {version}");
+    let mut reader = Reader::new(data);
+    ensure!(reader.u64()? == MAGIC, "not a b_linear file");
+    match reader.u8()? {
+        WHOLE => decode_whole(reader),
+        VERSION => decode_buckets(data, reader),
+        version => bail!("b_linear version {version}"),
+    }
+}
+
+fn decode_whole(mut reader: Reader) -> Result<(Container, Region)> {
+    let newest = reader.u64()?;
+    let level = reader.u8()?;
+    let unpacked = unzstd(reader.take(reader.left())?)?;
+    let mut region = Region::new();
+    let mut chunks = Reader::new(&unpacked);
+    read_chunks(&mut region, 0..CHUNKS, &mut chunks, unpacked.len())?;
+    ensure!(chunks.is_empty(), "data after the last chunk");
+    region.buffers.push(Arc::new(unpacked));
+    Ok((Container::BLinearV2 { level, newest }, region))
+}
+
+fn decode_buckets(data: &[u8], mut header: Reader) -> Result<(Container, Region)> {
     let level = header.u8()?;
     header.u32()?;
 
@@ -44,9 +68,20 @@ fn load(region: &mut Region, bucket: usize, record: &[u8]) -> Result<()> {
     let unpacked = zstd::bulk::decompress(record.take(packed)?, raw)?;
     ensure!(unpacked.len() == raw, "wrong length");
 
+    let chunks = bucket * BUCKET..(bucket + 1) * BUCKET;
+    read_chunks(region, chunks, &mut Reader::new(&unpacked), raw)?;
+    region.buffers.push(Arc::new(unpacked));
+    Ok(())
+}
+
+fn read_chunks(
+    region: &mut Region,
+    indexes: Range<usize>,
+    chunks: &mut Reader,
+    total: usize,
+) -> Result<()> {
     let buffer = region.buffers.len();
-    let mut chunks = Reader::new(&unpacked);
-    for index in bucket * BUCKET..(bucket + 1) * BUCKET {
+    for index in indexes {
         let size = chunks.u32()? as usize;
         if size == 0 {
             continue;
@@ -61,11 +96,39 @@ fn load(region: &mut Region, bucket: usize, record: &[u8]) -> Result<()> {
             xxh32(nbt, SEED) == sum,
             "chunk {index} has a wrong checksum"
         );
-        let end = raw - chunks.left();
+        let end = total - chunks.left();
         region.point(index, stamp, 0, buffer, end - len..end);
     }
-    region.buffers.push(Arc::new(unpacked));
     Ok(())
+}
+
+fn write_chunks(region: &Region, indexes: Range<usize>, out: &mut Vec<u8>) -> Result<bool> {
+    let mut used = false;
+    for index in indexes {
+        let Some(chunk) = region.chunk(index) else {
+            out.put_u32(0);
+            continue;
+        };
+        used = true;
+        out.put_u32(u32::try_from(META + chunk.data.len())?);
+        out.put_u32(chunk.data.len() as u32);
+        out.put_u64(chunk.stamp);
+        out.put_u32(xxh32(chunk.data, SEED));
+        out.put(chunk.data);
+    }
+    Ok(used)
+}
+
+pub fn encode_whole(region: &Region, stored_level: u8, newest: u64) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    write_chunks(region, 0..CHUNKS, &mut raw)?;
+    let mut out = Vec::new();
+    out.put_u64(MAGIC);
+    out.put_u8(WHOLE);
+    out.put_u64(newest);
+    out.put_u8(stored_level);
+    out.put(&zstd::bulk::compress(&raw, level(stored_level))?);
+    Ok(out)
 }
 
 pub fn encode(region: &Region, stored_level: u8) -> Result<Vec<u8>> {
@@ -79,20 +142,7 @@ pub fn encode(region: &Region, stored_level: u8) -> Result<Vec<u8>> {
     let mut bucket = Vec::new();
     for start in (0..CHUNKS).step_by(BUCKET) {
         bucket.clear();
-        let mut used = false;
-        for index in start..start + BUCKET {
-            let Some(chunk) = region.chunk(index) else {
-                bucket.put_u32(0);
-                continue;
-            };
-            used = true;
-            bucket.put_u32(u32::try_from(META + chunk.data.len())?);
-            bucket.put_u32(chunk.data.len() as u32);
-            bucket.put_u64(chunk.stamp);
-            bucket.put_u32(xxh32(chunk.data, SEED));
-            bucket.put(chunk.data);
-        }
-        if !used {
+        if !write_chunks(region, start..start + BUCKET, &mut bucket)? {
             continue;
         }
         let offset = out.len() as u64;
@@ -117,6 +167,20 @@ mod tests {
         let (container, back) = decode(&file).unwrap();
         assert_eq!(container, Container::BLinear { level: 6 });
         assert_same(&region, &back);
+    }
+
+    #[test]
+    fn files_of_older_servers_round_trip() {
+        let region = sample(&[0]);
+        let file = encode_whole(&region, 1, 77).unwrap();
+        let (container, back) = decode(&file).unwrap();
+        let expected = Container::BLinearV2 {
+            level: 1,
+            newest: 77,
+        };
+        assert_eq!(container, expected);
+        assert_same(&region, &back);
+        assert!(decode(&file[..file.len() - 9]).is_err());
     }
 
     #[test]

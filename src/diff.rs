@@ -6,7 +6,7 @@ use anyhow::Result;
 use crate::backup::Scan;
 use crate::content;
 use crate::id::{Id, IdMap};
-use crate::region::{CHUNKS, Region};
+use crate::region::Region;
 use crate::repo::Repo;
 use crate::store::Store;
 use crate::tree::{Entry, Node, Tree};
@@ -101,7 +101,8 @@ pub fn changed_chunks(store: &Store, old: &Node, new: &Node) -> Result<Option<Ve
     let (Node::Region { groups: old, .. }, Node::Region { groups: new, .. }) = (old, new) else {
         return Ok(None);
     };
-    let differs = |index: usize| old[index] != new[index];
+    let group = |groups: &[Option<Id>], index| groups.get(index).copied().flatten();
+    let differs = |index| group(old, index) != group(new, index);
     let old = content::region(store, old, differs)?;
     let new = content::region(store, new, differs)?;
     Ok(Some(different(&old, &new)))
@@ -112,5 +113,7 @@ pub fn different(old: &Region, new: &Region) -> Vec<usize> {
         (Some(old), Some(new)) => old.data == new.data,
         (old, new) => old.is_none() && new.is_none(),
     };
-    (0..CHUNKS).filter(|index| !same(index)).collect()
+    (0..old.len().max(new.len()))
+        .filter(|index| !same(index))
+        .collect()
 }

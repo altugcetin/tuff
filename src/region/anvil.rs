@@ -1,16 +1,12 @@
-use std::io::{Read, Write};
+use anyhow::{Context, Result, ensure};
 
-use anyhow::{Context, Result, bail, ensure};
-use flate2::Compression;
-use flate2::read::{GzDecoder, ZlibDecoder};
-use flate2::write::{GzEncoder, ZlibEncoder};
-
-use super::{CHUNKS, MAX_RAW, Region, lz4block};
+use super::scheme::{pack, unpack};
+use super::{CHUNKS, Region};
 use crate::wire::Reader;
 
 const SECTOR: usize = 4096;
-const HEADER: usize = 2 * SECTOR;
-const EXTERNAL: u8 = 0x80;
+
+pub const HEADER: usize = 2 * SECTOR;
 
 pub fn decode(data: &[u8]) -> Result<Region> {
     ensure!(data.len() >= HEADER, "shorter than its header");
@@ -62,42 +58,10 @@ pub fn encode(region: &Region) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn unpack(scheme: u8, body: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(body.len() * 8);
-    let limit = MAX_RAW as u64;
-    match scheme {
-        1 => GzDecoder::new(body).take(limit).read_to_end(&mut out)?,
-        2 => ZlibDecoder::new(body).take(limit).read_to_end(&mut out)?,
-        3 => return Ok(body.to_vec()),
-        4 => return lz4block::decode(body),
-        _ if scheme & EXTERNAL != 0 => return Ok(body.to_vec()),
-        _ => bail!("unknown compression {scheme}"),
-    };
-    ensure!(out.len() < MAX_RAW, "unpacks to more than {MAX_RAW} bytes");
-    Ok(out)
-}
-
-fn pack(scheme: u8, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    match scheme {
-        1 => {
-            let mut gzip = GzEncoder::new(out, Compression::default());
-            gzip.write_all(raw)?;
-            gzip.finish()?;
-        }
-        2 => {
-            let mut zlib = ZlibEncoder::new(out, Compression::default());
-            zlib.write_all(raw)?;
-            zlib.finish()?;
-        }
-        4 => lz4block::encode(raw, out),
-        _ => out.extend_from_slice(raw),
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::region::scheme::EXTERNAL;
     use crate::region::testing::{assert_same, nbt, sample};
 
     #[test]

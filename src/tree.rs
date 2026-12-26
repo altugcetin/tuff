@@ -42,7 +42,7 @@ pub enum Node {
     Region {
         size: u64,
         container: Container,
-        groups: Box<[Option<Id>; GROUPS]>,
+        groups: Box<[Option<Id>]>,
     },
 }
 
@@ -103,7 +103,8 @@ impl Tree {
                     Packing::Plain => 2,
                     Packing::Gzip { .. } => 3,
                 },
-                Node::Region { .. } => 4,
+                Node::Region { groups, .. } if groups.len() == GROUPS => 4,
+                Node::Region { .. } => 5,
             };
             out.put_u8(kind);
             out.put_bytes(entry.name.as_bytes());
@@ -136,9 +137,14 @@ impl Tree {
                 } => {
                     out.put_varint(*size);
                     container.write(&mut out);
+                    if kind == 5 {
+                        out.put_u8((groups.len() / GROUPS) as u8);
+                    }
                     let used = |(at, group): (usize, &Option<Id>)| u16::from(group.is_some()) << at;
-                    out.put_u16(groups.iter().enumerate().map(used).sum());
-                    groups.iter().flatten().for_each(|id| out.put_id(id));
+                    for layer in groups.chunks(GROUPS) {
+                        out.put_u16(layer.iter().enumerate().map(used).sum());
+                        layer.iter().flatten().for_each(|id| out.put_id(id));
+                    }
                 }
             }
         }
@@ -196,20 +202,23 @@ fn read_entry(reader: &mut Reader) -> Result<Entry> {
                 pieces,
             }
         }
-        4 => {
+        4 | 5 => {
             let size = reader.varint()?;
             let container = Container::read(reader)?;
-            let used = reader.u16()?;
-            let mut groups = [None; GROUPS];
-            for (at, group) in groups.iter_mut().enumerate() {
-                if used >> at & 1 == 1 {
-                    *group = Some(reader.id()?);
+            let layers = if kind == 4 { 1 } else { reader.u8()?.into() };
+            let mut groups = vec![None; layers * GROUPS].into_boxed_slice();
+            for layer in groups.chunks_mut(GROUPS) {
+                let used = reader.u16()?;
+                for (at, group) in layer.iter_mut().enumerate() {
+                    if used >> at & 1 == 1 {
+                        *group = Some(reader.id()?);
+                    }
                 }
             }
             Node::Region {
                 size,
                 container,
-                groups: Box::new(groups),
+                groups,
             }
         }
         _ => bail!("unknown entry kind {kind}"),
@@ -253,6 +262,14 @@ mod tests {
             container: Container::BLinear { level: 6 },
             groups: Box::new(groups),
         };
+        let mut layers = vec![None; 3 * GROUPS];
+        layers[GROUPS] = Some(Id::of(b"poi"));
+        layers[3 * GROUPS - 1] = Some(Id::of(b"entities"));
+        let sectors = Node::Region {
+            size: 1,
+            container: Container::Sector,
+            groups: layers.into(),
+        };
         Tree {
             entries: vec![
                 entry("a", Node::Dir(Id::of(b"dir"))),
@@ -260,6 +277,7 @@ mod tests {
                 entry("c", file(Packing::Plain)),
                 entry("d", file(Packing::Gzip { os: 255 })),
                 entry("r.0.0.b_linear", region),
+                entry("r.0.0.sf", sectors),
             ],
         }
     }
@@ -271,6 +289,7 @@ mod tests {
         assert_eq!(tree.find("c".as_ref()), Some(&tree.entries[2]));
         assert_eq!(tree.find("x".as_ref()), None);
         assert_eq!(tree.entries[4].node.objects().count(), 2);
+        assert_eq!(tree.entries[5].node.objects().count(), 2);
     }
 
     #[test]

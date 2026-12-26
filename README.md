@@ -18,7 +18,10 @@ and a world can even change its format without being stored again.
 |---|---|
 | `.mca`, `.mcr` | gzip, zlib, lz4 and uncompressed chunks, `.mcc` files next to them |
 | `.linear` | versions 1 and 2 |
-| `.b_linear` | version 3 |
+| `.b_linear`, `.o_linear` | versions 2 and 3 |
+| `.pump` | Pumpkin |
+| `.sf` | Paper's sector files, `.sfe` files next to them |
+| `.2dr`, `.3dr` | CubicChunks, `.ext` folders next to them |
 
 Everything else, such as player data, plugin databases and configs, is stored too, in pieces that
 only change where the file changed. A region file tuff cannot read is kept byte for byte.

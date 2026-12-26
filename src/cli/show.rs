@@ -9,7 +9,7 @@ use super::{Screen, inside, local, open, scanned, with_meter};
 use crate::backup::{self, Progress};
 use crate::content;
 use crate::diff::{self, Change, Trees};
-use crate::region::Format;
+use crate::region::{Format, Position};
 use crate::repo::Access;
 use crate::restore;
 use crate::snapshot::Size;
@@ -77,14 +77,18 @@ fn print_changes(
             writeln!(out, "{kind} {path}")?;
             continue;
         };
+        let place = |&index: &usize| match change.path.file_name().and_then(Position::of) {
+            Some(position) => position.chunk(index),
+            None => ((index % 32) as i64, (index / 32) as i64),
+        };
+        let mut chunks: Vec<_> = chunks.iter().map(place).collect();
+        chunks.sort_by_key(|&(x, z)| (z, x));
+        chunks.dedup();
         let plural = if chunks.len() == 1 { "" } else { "s" };
         writeln!(out, "{kind} {path} ({} chunk{plural})", chunks.len())?;
         if list {
-            let (x, z) =
-                restore::position(change.path.file_name().unwrap_or_default()).unwrap_or_default();
-            for index in chunks {
-                let (dx, dz) = ((index % 32) as i32, (index / 32) as i32);
-                writeln!(out, "    {} {}", x * 32 + dx, z * 32 + dz)?;
+            for (x, z) in chunks {
+                writeln!(out, "    {x} {z}")?;
             }
         }
     }
