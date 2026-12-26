@@ -264,6 +264,18 @@ pub(crate) mod testing {
         out
     }
 
+    pub fn noise(len: usize) -> Vec<u8> {
+        let mut state = 1u64;
+        std::iter::repeat_with(|| {
+            state = state
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
+            (state >> 56) as u8
+        })
+        .take(len)
+        .collect()
+    }
+
     pub fn assert_same(a: &Region, b: &Region) {
         for index in 0..CHUNKS {
             assert!(a.chunk(index) == b.chunk(index), "chunk {index} differs");

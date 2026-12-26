@@ -79,6 +79,7 @@ fn checksum(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::region::testing::noise;
 
     #[test]
     fn reads_what_java_wrote() {
@@ -91,10 +92,7 @@ mod tests {
 
     #[test]
     fn round_trips() {
-        let noise: Vec<u8> = (0..70_000u32)
-            .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 13) as u8)
-            .collect();
-        for raw in [&[][..], b"tuff", &[3; 200_000], &noise] {
+        for raw in [&[][..], b"tuff", &[3; 200_000], &noise(70_000)] {
             let mut file = Vec::new();
             encode(raw, &mut file);
             assert_eq!(decode(&file).unwrap(), raw);

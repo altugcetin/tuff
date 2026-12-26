@@ -69,6 +69,13 @@ pub fn write(slots: &[Option<Chunk>; SLOTS]) -> Vec<u8> {
     out
 }
 
+pub fn lengths(head: &[u8]) -> impl Iterator<Item = usize> {
+    let lengths = head[..SLOTS * 4].as_chunks().0;
+    lengths
+        .iter()
+        .map(|&len| (u32::from_be_bytes(len) as usize).saturating_sub(1))
+}
+
 pub struct Group<'a>(pub [Option<Chunk<'a>>; SLOTS]);
 
 impl<'a> Group<'a> {
