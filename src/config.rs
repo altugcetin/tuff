@@ -125,7 +125,7 @@ impl Default for Schedule {
 }
 
 fn save_off() -> Vec<String> {
-    vec!["save-off".into(), "save-all flush".into()]
+    vec!["save-off".into(), "save-all".into()]
 }
 
 fn save_on() -> Vec<String> {
@@ -133,7 +133,7 @@ fn save_on() -> Vec<String> {
 }
 
 fn flush_time() -> Every {
-    Every(Duration::from_secs(5))
+    Every(Duration::from_secs(10))
 }
 
 impl Config {

@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,11 +46,12 @@ impl Console {
         Ok(console)
     }
 
-    pub fn run(&mut self, command: &str) -> Result<String> {
+    pub fn run(&mut self, command: &str, stop: &AtomicBool) -> Result<String> {
         let first = self.ask(command)?;
         let mut answer = first.clone();
         let start = Instant::now();
-        while first.contains(STARTED) && !answer.contains(FINISHED) {
+        while first.contains(STARTED) && !answer.contains(FINISHED) && !stop.load(Ordering::Relaxed)
+        {
             ensure!(!answer.contains(FAILED), "the server could not save");
             ensure!(start.elapsed() < SAVING, "the server is still saving");
             thread::sleep(POLL);

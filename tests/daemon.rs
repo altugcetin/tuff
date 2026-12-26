@@ -105,9 +105,10 @@ fn talk(mut stream: TcpStream, password: &str, heard: &Heard) {
             let mut heard = heard.lock().unwrap();
             let asked = heard.iter().filter(|old| **old == text).count();
             answer = match text.as_str() {
-                "save-all" => "Unknown command",
-                "save-all flush" if asked % 3 == 0 => "Saving the game (this may take a moment!)",
-                "save-all flush" => "A save is running already",
+                "save-all flush" => "Unknown command",
+                "save-all slow" if asked == 0 => "Saving the game (this may take a moment!)",
+                "save-all" if asked % 3 == 0 => "Saving the game (this may take a moment!)",
+                "save-all" | "save-all slow" => "A save is running already",
                 _ => "done",
             };
             heard.push(text);
@@ -239,13 +240,13 @@ fn rcon_pauses_saving() {
     server.append_config(&text);
     let out = server.command(&["commit"]).output().unwrap();
     assert_eq!(errors(&out), "");
-    let save = "save-all flush";
+    let save = "save-all";
     let expected = ["save-off", save, save, save, save, "save-on"];
     assert_eq!(*heard.lock().unwrap(), expected);
 
-    server.append_config("before = [\"save-all\"]");
+    server.append_config("before = [\"save-all flush\"]");
     let out = server.command(&["commit"]).output().unwrap();
-    assert!(errors(&out).contains("does not know \"save-all\", the snapshot only holds"));
+    assert!(errors(&out).contains("does not know \"save-all flush\", the snapshot only holds"));
 
     server.write("password", b"wrong");
     let out = server.command(&["commit"]).output().unwrap();
@@ -264,4 +265,21 @@ fn a_stopped_server_needs_no_rcon() {
     let out = server.command(&["commit"]).output().unwrap();
     assert!(out.status.success());
     assert_eq!(errors(&out), "");
+}
+
+#[test]
+fn a_stop_does_not_wait_for_a_slow_save() {
+    let server = server();
+    server.write("a", b"1");
+    let (address, heard) = console("x");
+    let before = "before = [\"save-off\", \"save-all slow\"]";
+    let text = format!("[rcon]\naddress = \"{address}\"\npassword = \"x\"\n{before}\n");
+    server.append_config(&text);
+    let daemon = Running::start(&server);
+    wait(&server, "slow save", || heard.lock().unwrap().len() > 3);
+    let start = Instant::now();
+    daemon.stop();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(heard.lock().unwrap().last().unwrap(), "save-on");
+    assert_eq!(count(&server), 0);
 }

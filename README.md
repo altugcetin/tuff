@@ -105,10 +105,12 @@ address = "127.0.0.1:25575"
 password-file = "/srv/smp/rcon-password"
 ```
 
-It then runs `save-off` and `save-all flush` before a snapshot and `save-on` after it, even when
-the backup fails. `before` and `after` change these commands. `wait` is the pause between saving
-and reading, `5s` unless you change it. Keep it above the flush delay of your server, which is 3
-seconds for `.b_linear`.
+It then runs `save-off` and `save-all` before a snapshot and `save-on` after it, even when the
+backup fails. `before` and `after` change these commands. `wait` is the time the server gets to
+write everything to the disk, `10s` unless you change it. Keep it above the flush delay of your
+server, which is 3 seconds for `.b_linear`. A chunk that is still not written by then, because the
+server is busy generating terrain for example, is in the next snapshot. `save-all flush` leaves
+nothing behind, but it freezes the server until the disk is done.
 
 Folia and its forks may not have `save-all`. tuff warns about it, and the snapshot is then as old
 as the last autosave. Lophine has a `save_all_command` setting to turn it on.

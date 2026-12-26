@@ -78,7 +78,7 @@ impl<'a> Pause<'a> {
             hook(self.root, command, &[])?;
         }
         if let Some(rcon) = &self.config.rcon
-            && self.console(rcon, &rcon.before)
+            && self.console(rcon, &rcon.before, progress)
         {
             progress.sleep(rcon.wait.0);
         }
@@ -87,7 +87,7 @@ impl<'a> Pause<'a> {
 
     fn end(&mut self) -> Result<()> {
         if let Some(rcon) = &self.config.rcon {
-            self.console(rcon, &rcon.after);
+            self.console(rcon, &rcon.after, &Progress::default());
         }
         let hooks = self.config.hooks.after.iter();
         let results: Vec<_> = hooks.map(|command| hook(self.root, command, &[])).collect();
@@ -95,7 +95,7 @@ impl<'a> Pause<'a> {
         results.into_iter().collect()
     }
 
-    fn console(&mut self, rcon: &Rcon, commands: &[String]) -> bool {
+    fn console(&mut self, rcon: &Rcon, commands: &[String], progress: &Progress) -> bool {
         let mut console = match Console::open(rcon) {
             Ok(console) => console,
             Err(error) => {
@@ -109,7 +109,7 @@ impl<'a> Pause<'a> {
             }
         };
         for command in commands {
-            match console.run(command) {
+            match console.run(command, &progress.stop) {
                 Ok(answer) if answer.starts_with("Unknown") => {
                     let mut note = format!("the server does not know {command:?}");
                     if command.starts_with("save-all") {
