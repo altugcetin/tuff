@@ -109,8 +109,11 @@ impl<'a> Pause<'a> {
         for command in commands {
             match console.run(command) {
                 Ok(answer) if answer.starts_with("Unknown") => {
-                    self.notes
-                        .push(format!("the server does not know {command:?}"));
+                    let mut note = format!("the server does not know {command:?}");
+                    if command.starts_with("save-all") {
+                        note += ", the snapshot only holds what it saved on its own";
+                    }
+                    self.notes.push(note);
                 }
                 Ok(_) => {}
                 Err(error) => self.notes.push(format!("rcon {}: {error:#}", rcon.address)),

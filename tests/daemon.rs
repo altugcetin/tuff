@@ -102,10 +102,15 @@ fn talk(mut stream: TcpStream, password: &str, heard: &Heard) {
                 id = (-1i32).to_le_bytes().to_vec();
             }
         } else {
-            if text == "save-all flush" {
-                answer = "Unknown command";
-            }
-            heard.lock().unwrap().push(text);
+            let mut heard = heard.lock().unwrap();
+            let asked = heard.iter().filter(|old| **old == text).count();
+            answer = match text.as_str() {
+                "save-all" => "Unknown command",
+                "save-all flush" if asked % 3 == 0 => "Saving the game (this may take a moment!)",
+                "save-all flush" => "A save is running already",
+                _ => "done",
+            };
+            heard.push(text);
         }
         let mut out = (answer.len() as i32 + 10).to_le_bytes().to_vec();
         out.extend(id);
@@ -232,12 +237,14 @@ fn rcon_pauses_saving() {
     let text = format!("[rcon]\naddress = \"{address}\"\npassword-file = {file:?}\n");
     server.append_config(&text);
     let out = server.command(&["commit"]).output().unwrap();
-    assert!(out.status.success(), "{}", errors(&out));
-    assert_eq!(
-        *heard.lock().unwrap(),
-        ["save-off", "save-all flush", "save-on"]
-    );
-    assert!(errors(&out).contains("does not know \"save-all flush\""));
+    assert_eq!(errors(&out), "");
+    let save = "save-all flush";
+    let expected = ["save-off", save, save, save, save, "save-on"];
+    assert_eq!(*heard.lock().unwrap(), expected);
+
+    server.append_config("before = [\"save-all\"]");
+    let out = server.command(&["commit"]).output().unwrap();
+    assert!(errors(&out).contains("does not know \"save-all\", the snapshot only holds"));
 
     server.write("password", b"wrong");
     let out = server.command(&["commit"]).output().unwrap();

@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -12,6 +13,11 @@ const COMMAND: i32 = 2;
 const MAX_PACKET: usize = 1 << 16;
 const CONNECT: Duration = Duration::from_secs(5);
 const ANSWER: Duration = Duration::from_secs(300);
+const SAVING: Duration = Duration::from_secs(120);
+const POLL: Duration = Duration::from_millis(250);
+const STARTED: &str = "Saving the game";
+const FINISHED: &str = "Saved the game";
+const FAILED: &str = "Unable to save";
 
 pub struct Console {
     stream: TcpStream,
@@ -40,6 +46,22 @@ impl Console {
     }
 
     pub fn run(&mut self, command: &str) -> Result<String> {
+        let first = self.ask(command)?;
+        let mut answer = first.clone();
+        let start = Instant::now();
+        while first.contains(STARTED) && !answer.contains(FINISHED) {
+            ensure!(!answer.contains(FAILED), "the server could not save");
+            ensure!(start.elapsed() < SAVING, "the server is still saving");
+            thread::sleep(POLL);
+            answer = self.ask(command)?;
+            if answer.contains(STARTED) {
+                break;
+            }
+        }
+        Ok(first)
+    }
+
+    fn ask(&mut self, command: &str) -> Result<String> {
         self.send(COMMAND, command)?;
         loop {
             let (id, text) = self
