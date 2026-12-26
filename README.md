@@ -60,7 +60,8 @@ tuff commit
 ```
 
 Without `--repo` the repository is the `.tuff` folder inside the server. That is fine for undoing
-mistakes, but it dies with the disk. Use one repository per server.
+mistakes, but it dies with the disk. Use one repository per server, unless they are
+[parts of one world](#split-worlds).
 
 ```
 tuff status              what changed since the last snapshot
