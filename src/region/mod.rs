@@ -6,6 +6,7 @@ mod lz4block;
 
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 
@@ -160,7 +161,7 @@ struct Slot {
 }
 
 pub struct Region {
-    buffers: Vec<Vec<u8>>,
+    buffers: Vec<Arc<Vec<u8>>>,
     slots: Vec<Option<Slot>>,
 }
 
@@ -192,7 +193,7 @@ impl Region {
 
     pub fn insert(&mut self, index: usize, stamp: u64, scheme: u8, data: Vec<u8>) {
         let end = data.len();
-        self.buffers.push(data);
+        self.buffers.push(Arc::new(data));
         self.point(index, stamp, scheme, self.buffers.len() - 1, 0..end);
     }
 

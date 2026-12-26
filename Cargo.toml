@@ -10,10 +10,18 @@ publish = false
 [dependencies]
 anyhow = "1"
 blake3 = "1"
+clap = { version = "4", features = ["derive", "wrap_help"] }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
+globset = { version = "0.4", default-features = false }
+jiff = { version = "0.2", features = ["serde"] }
 libz-sys = { version = "1", features = ["static"] }
 lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 rayon = "1"
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+signal-hook = "0.4"
+thiserror = "2"
+toml = "1"
 xxhash-rust = { version = "0.8", features = ["xxh32", "xxh64"] }
 zstd = { version = "0.14", default-features = false }
 

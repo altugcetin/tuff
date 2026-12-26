@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -42,7 +43,7 @@ fn real_regions_round_trip() {
                     let mut grouped = Region::new();
                     for index in 0..GROUPS {
                         if let Some(raw) = group::pack(&region, index) {
-                            group::unpack(raw, index, &mut grouped).unwrap();
+                            group::unpack(Arc::new(raw), index, &mut grouped).unwrap();
                         }
                     }
                     assert!(same(&region, &grouped), "{}", path.display());

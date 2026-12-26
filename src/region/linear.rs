@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail, ensure};
 use xxhash_rust::xxh64::xxh64;
 
@@ -44,7 +46,7 @@ fn decode_v1(version: u8, mut reader: Reader) -> Result<(Container, Region)> {
         at += size;
     }
     ensure!(at == unpacked.len(), "data after the last chunk");
-    region.buffers.push(unpacked);
+    region.buffers.push(Arc::new(unpacked));
     let container = Container::LinearV1 {
         version,
         level,
@@ -121,7 +123,7 @@ fn decode_v2(mut reader: Reader) -> Result<(Container, Region)> {
             region.point(index, stamp, 0, region.buffers.len(), start..start + len);
         }
         ensure!(chunks.is_empty(), "data after bucket {bucket}");
-        region.buffers.push(unpacked);
+        region.buffers.push(Arc::new(unpacked));
     }
     ensure!(reader.u64()? == MAGIC, "footer is wrong");
     ensure!(reader.is_empty(), "data after the footer");

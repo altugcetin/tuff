@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Result, ensure};
 
 use super::{CHUNKS, Chunk, Region};
@@ -31,7 +33,7 @@ pub fn pack(region: &Region, group: usize) -> Option<Vec<u8>> {
     slots.iter().any(Option::is_some).then(|| write(&slots))
 }
 
-pub fn unpack(raw: Vec<u8>, group: usize, region: &mut Region) -> Result<()> {
+pub fn unpack(raw: Arc<Vec<u8>>, group: usize, region: &mut Region) -> Result<()> {
     let buffer = region.buffers.len();
     let slots = Group::parse(&raw)?.0;
     for (slot, chunk) in slots.iter().enumerate() {
@@ -128,7 +130,7 @@ mod tests {
         let mut back = Region::new();
         for group in 0..GROUPS {
             match pack(&region, group) {
-                Some(raw) => unpack(raw, group, &mut back).unwrap(),
+                Some(raw) => unpack(Arc::new(raw), group, &mut back).unwrap(),
                 None => assert_eq!(group, 3),
             }
         }

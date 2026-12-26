@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result, ensure};
 use xxhash_rust::xxh32::xxh32;
 
@@ -62,7 +64,7 @@ fn load(region: &mut Region, bucket: usize, record: &[u8]) -> Result<()> {
         let end = raw - chunks.left();
         region.point(index, stamp, 0, buffer, end - len..end);
     }
-    region.buffers.push(unpacked);
+    region.buffers.push(Arc::new(unpacked));
     Ok(())
 }
 
