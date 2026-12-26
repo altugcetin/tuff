@@ -1,8 +1,18 @@
+use anyhow::Result;
 use jiff::tz::TimeZone;
 
 use crate::config::Keep;
 use crate::id::{Id, IdSet};
-use crate::repo::Snapshots;
+use crate::repo::{Repo, Snapshots};
+
+pub fn run(repo: &Repo) -> Result<usize> {
+    let keep = &repo.config.keep;
+    let expired = expired(&repo.snapshots()?, &repo.tags()?, keep, &TimeZone::system());
+    for id in &expired {
+        repo.forget(id)?;
+    }
+    Ok(expired.len())
+}
 
 pub fn expired(
     snapshots: &Snapshots,

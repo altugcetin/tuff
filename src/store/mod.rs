@@ -292,6 +292,21 @@ impl Store {
         chain
     }
 
+    pub fn families(&self, ids: Vec<Id>) -> Vec<Vec<Id>> {
+        let mut keyed: Vec<_> = ids
+            .into_par_iter()
+            .map(|id| {
+                let chain = self.chain(&id);
+                (chain.last().map(|(root, _)| *root), chain.len(), id)
+            })
+            .collect();
+        keyed.par_sort_unstable();
+        keyed
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|family| family.iter().map(|(_, _, id)| *id).collect())
+            .collect()
+    }
+
     pub fn base(&self, id: &Id) -> Result<Option<Base>> {
         let chain = self.chain(id);
         let Some((root, _)) = chain.last() else {

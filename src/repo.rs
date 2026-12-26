@@ -193,10 +193,18 @@ impl Repo {
     }
 
     pub fn save(&self, snapshot: &Snapshot) -> Result<Id> {
-        let text = snapshot.encode()?;
+        self.save_text(&snapshot.encode()?)
+    }
+
+    pub fn save_text(&self, text: &str) -> Result<Id> {
         let id = Id::of(text.as_bytes());
         write_atomic(&self.snapshot_path(&id), text.as_bytes())?;
         Ok(id)
+    }
+
+    pub fn snapshot_text(&self, id: &Id) -> Result<String> {
+        let path = self.snapshot_path(id);
+        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
     }
 
     pub fn forget(&self, id: &Id) -> Result<()> {
@@ -286,6 +294,17 @@ impl Repo {
         );
         Ok(at)
     }
+}
+
+pub fn locate(path: &Path) -> Result<PathBuf> {
+    if !Repo::exists(path) && path.join(DIR).exists() {
+        return Ok(Place::find(path)?.repo);
+    }
+    Ok(path.to_owned())
+}
+
+pub fn parse_snapshot(text: &str) -> Result<Snapshot> {
+    Snapshot::decode(text).context("snapshot is damaged")
 }
 
 pub fn check_tag(name: &str) -> Result<()> {

@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use crate::fsutil::sync_dir;
 use crate::id::{Id, IdSet};
 use crate::repo::{Access, Repo};
-use crate::store::{PackInfo, Store};
+use crate::store::PackInfo;
 use crate::walk::Marks;
 
 const DAMAGED: &str = "damaged";
@@ -67,7 +67,8 @@ fn check(repo: &Repo, broken: &[anyhow::Error], data: bool, repair: bool) -> Res
             data || packs.any(|at| rotten.contains(&at.pack))
         })
         .collect();
-    let lost: IdSet = families(store, suspects)
+    let lost: IdSet = store
+        .families(suspects)
         .par_iter()
         .flat_map_iter(|family| family.iter().filter(|id| store.load(id).is_err()))
         .copied()
@@ -116,21 +117,6 @@ fn check(repo: &Repo, broken: &[anyhow::Error], data: bool, repair: bool) -> Res
     }
     report.objects = store.len();
     Ok(report)
-}
-
-fn families(store: &Store, ids: Vec<Id>) -> Vec<Vec<Id>> {
-    let mut keyed: Vec<_> = ids
-        .into_par_iter()
-        .map(|id| {
-            let chain = store.chain(&id);
-            (chain.last().map(|(root, _)| *root), chain.len(), id)
-        })
-        .collect();
-    keyed.par_sort_unstable();
-    let families = keyed.chunk_by(|a, b| a.0 == b.0);
-    families
-        .map(|family| family.iter().map(|(_, _, id)| *id).collect())
-        .collect()
 }
 
 fn salvage(repo: &Repo, packs: &[PackInfo], mut bad: HashSet<u32>, lost: &IdSet) -> Result<()> {

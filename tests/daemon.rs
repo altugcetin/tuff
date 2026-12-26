@@ -1,0 +1,259 @@
+mod common;
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::*;
+
+struct Running(Child);
+
+impl Running {
+    fn start(server: &Server) -> Self {
+        let mut command = server.command(&["daemon"]);
+        let output = fs::File::create(server.path("logs.txt")).unwrap();
+        command.stdout(output.try_clone().unwrap()).stderr(output);
+        Self(command.spawn().unwrap())
+    }
+
+    fn signal(&self, name: &str) {
+        let id = self.0.id().to_string();
+        output(Command::new("kill").args(["-s", name, &id]));
+    }
+
+    fn stop(mut self) {
+        self.signal("TERM");
+        assert!(self.0.wait().unwrap().success());
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait(server: &Server, what: &str, check: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !check() {
+        let log = fs::read_to_string(server.path("logs.txt")).unwrap_or_default();
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "no {what}: {log}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn server() -> Server {
+    let server = Server::new();
+    server.set("every", "\"1s\"");
+    let exclude = "[\"session.lock\", \"/logs.txt\", \"/hooks\"]";
+    let path = server.path(".tuff/config.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    let (start, rest) = text.split_once("exclude = [").unwrap();
+    let rest = rest
+        .split_once("\n]")
+        .or_else(|| rest.split_once(']'))
+        .unwrap()
+        .1;
+    fs::write(&path, format!("{start}exclude = {exclude}{rest}")).unwrap();
+    server
+}
+
+fn count(server: &Server) -> usize {
+    server.tuff(&["log"]).lines().count()
+}
+
+fn hooks(server: &Server) -> String {
+    fs::read_to_string(server.path("hooks")).unwrap_or_default()
+}
+
+type Heard = Arc<Mutex<Vec<String>>>;
+
+fn console(password: &'static str) -> (String, Heard) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let heard = Heard::default();
+    let list = heard.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            talk(stream.unwrap(), password, &list);
+        }
+    });
+    (address, heard)
+}
+
+fn talk(mut stream: TcpStream, password: &str, heard: &Heard) {
+    let mut len = [0; 4];
+    while stream.read_exact(&mut len).is_ok() {
+        let mut packet = vec![0; i32::from_le_bytes(len) as usize];
+        stream.read_exact(&mut packet).unwrap();
+        let mut id = packet[..4].to_vec();
+        let text = String::from_utf8(packet[8..packet.len() - 2].to_vec()).unwrap();
+        let mut answer = "done";
+        if packet[4] == 3 {
+            if text != password {
+                id = (-1i32).to_le_bytes().to_vec();
+            }
+        } else {
+            if text == "save-all flush" {
+                answer = "Unknown command";
+            }
+            heard.lock().unwrap().push(text);
+        }
+        let mut out = (answer.len() as i32 + 10).to_le_bytes().to_vec();
+        out.extend(id);
+        out.extend([2, 0, 0, 0]);
+        out.extend(answer.as_bytes());
+        out.extend([0, 0]);
+        stream.write_all(&out).unwrap();
+    }
+}
+
+#[test]
+fn the_daemon_backs_up_and_stops() {
+    let server = server();
+    server.write("a", b"1");
+    let daemon = Running::start(&server);
+    wait(&server, "first snapshot", || count(&server) == 1);
+    let output = server.command(&["daemon"]).output().unwrap();
+    assert!(errors(&output).contains("running for this repository already"));
+    server.write("a", b"22");
+    wait(&server, "second snapshot", || count(&server) == 2);
+    let start = Instant::now();
+    daemon.stop();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let log = fs::read_to_string(server.path("logs.txt")).unwrap();
+    assert!(log.contains("nothing changed") || log.matches("saved").count() == 2);
+    assert!(!log.contains("error"), "{log}");
+}
+
+#[test]
+fn the_daemon_prunes_and_pushes() {
+    let server = server();
+    for rule in ["hourly", "daily", "weekly", "monthly"] {
+        server.set(rule, "0");
+    }
+    server.set("last", "2");
+    let disk = tempfile::tempdir().unwrap();
+    let copy = disk.path().join("smp");
+    server.tuff(&["remote", "disk", copy.to_str().unwrap(), "--auto"]);
+    for turn in 1..=4 {
+        server.write("a", vec![1; turn]);
+        server.commit();
+    }
+    server.write("a", b"last");
+    let daemon = Running::start(&server);
+    wait(&server, "pruning", || count(&server) == 2);
+    daemon.stop();
+    assert_eq!(files(&copy.join("snapshots")).len(), 5);
+}
+
+#[test]
+fn failures_reach_the_failed_hook() {
+    let server = server();
+    server.write("a", b"1");
+    server.append_config("");
+    server.set("before", "[\"exit 4\"]");
+    server.set("after", "[\"echo after >> hooks\"]");
+    server.set("failed", "[\"echo $TUFF_ERROR >> hooks\"]");
+    let daemon = Running::start(&server);
+    wait(&server, "failed hook", || {
+        hooks(&server).contains("commit: hook")
+    });
+    daemon.stop();
+    assert!(hooks(&server).starts_with("after\ncommit: hook \"exit 4\" ended with"));
+    assert_eq!(count(&server), 0);
+}
+
+#[test]
+fn hooks_run_around_a_commit() {
+    let server = server();
+    server.write("a", b"1");
+    server.set("before", "[\"echo before >> hooks; echo dump > dump.sql\"]");
+    server.set("after", "[\"echo after >> hooks\", \"exit 1\"]");
+    let out = server.command(&["commit"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(errors(&out).contains("warning: hook \"exit 1\""));
+    assert_eq!(hooks(&server), "before\nafter\n");
+    assert_eq!(server.tuff(&["cat", "HEAD", "dump.sql"]), "dump\n");
+    assert!(!server.path(".tuff/paused").exists());
+}
+
+#[test]
+fn an_interrupted_commit_still_resumes_the_server() {
+    let server = server();
+    server.write("a", b"1");
+    server.set("before", "[\"echo before >> hooks; sleep 1\"]");
+    server.set("after", "[\"echo after >> hooks\"]");
+    let mut child = server
+        .command(&["commit"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait(&server, "before hook", || hooks(&server) == "before\n");
+    output(Command::new("kill").arg(child.id().to_string()));
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(hooks(&server), "before\nafter\n");
+    assert_eq!(count(&server), 0);
+}
+
+#[test]
+fn a_killed_commit_is_resumed_by_the_daemon() {
+    let server = server();
+    server.write("a", b"1");
+    server.set("before", "[\"echo before >> hooks; sleep 1\"]");
+    server.set("after", "[\"echo after >> hooks\"]");
+    let mut child = server.command(&["commit"]).spawn().unwrap();
+    wait(&server, "before hook", || hooks(&server) == "before\n");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(server.path(".tuff/paused").exists());
+    let daemon = Running::start(&server);
+    wait(&server, "resume", || {
+        hooks(&server).starts_with("before\nafter\n")
+    });
+    daemon.stop();
+}
+
+#[test]
+fn rcon_pauses_saving() {
+    let server = server();
+    server.write("a", b"1");
+    let (address, heard) = console("secret");
+    server.write("password", b"secret\n");
+    let file = server.path("password");
+    let text = format!("[rcon]\naddress = \"{address}\"\npassword-file = {file:?}\n");
+    server.append_config(&text);
+    let out = server.command(&["commit"]).output().unwrap();
+    assert!(out.status.success(), "{}", errors(&out));
+    assert_eq!(
+        *heard.lock().unwrap(),
+        ["save-off", "save-all flush", "save-on"]
+    );
+    assert!(errors(&out).contains("does not know \"save-all flush\""));
+
+    server.write("password", b"wrong");
+    let out = server.command(&["commit"]).output().unwrap();
+    assert!(out.status.success() && errors(&out).contains("refused the rcon password"));
+}
+
+#[test]
+fn a_stopped_server_needs_no_rcon() {
+    let server = server();
+    server.write("a", b"1");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    server.append_config(&format!("[rcon]\naddress = \"{port}\"\npassword = \"x\"\n"));
+    let out = server.command(&["commit"]).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(errors(&out), "");
+}

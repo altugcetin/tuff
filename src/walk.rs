@@ -58,6 +58,11 @@ impl Marks {
         }
     }
 
+    pub fn gaps(&mut self, repo: &Repo, tree: Id) -> Vec<Id> {
+        self.add(repo, tree, Path::new(""));
+        self.missing.drain(..).map(|(_, id)| id).collect()
+    }
+
     pub fn into_set(mut self) -> IdSet {
         self.objects.extend(self.trees);
         self.objects

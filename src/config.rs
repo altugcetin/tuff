@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -7,7 +8,9 @@ use anyhow::{Context, Result, ensure};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+use crate::fsutil::write_atomic;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub level: i32,
@@ -22,7 +25,7 @@ pub struct Config {
     pub remotes: BTreeMap<String, Remote>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Keep {
     pub last: usize,
@@ -33,7 +36,7 @@ pub struct Keep {
     pub yearly: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Schedule {
     pub every: Every,
@@ -41,7 +44,7 @@ pub struct Schedule {
     pub prune: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Hooks {
     pub before: Vec<String>,
@@ -49,7 +52,7 @@ pub struct Hooks {
     pub failed: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Rcon {
     pub address: String,
@@ -63,7 +66,7 @@ pub struct Rcon {
     pub after: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Remote {
     pub url: String,
@@ -148,6 +151,25 @@ impl Config {
         Ok(())
     }
 
+    pub fn add_remote(path: &Path, name: &str, remote: Remote) -> Result<()> {
+        let mut config = Self::load(path)?;
+        ensure!(
+            !config.remotes.contains_key(name),
+            "remote {name} exists already"
+        );
+        let table = BTreeMap::from([(name, &remote)]);
+        let added = toml::to_string(&BTreeMap::from([("remotes", table)]))?;
+        let text = format!("{}\n\n{added}", fs::read_to_string(path)?.trim_end());
+        let written: Self = toml::from_str(&text)?;
+        config.remotes.insert(name.to_owned(), remote);
+        ensure!(
+            written == config,
+            "add the remote to {} by hand",
+            path.display()
+        );
+        write_atomic(path, text.as_bytes())
+    }
+
     pub fn threads(&self) -> usize {
         match self.threads {
             0 => {
@@ -162,15 +184,21 @@ impl Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Every(pub Duration);
 
-impl Serialize for Every {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl fmt::Display for Every {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let seconds = self.0.as_secs();
         let units = [(86400, 'd'), (3600, 'h'), (60, 'm')];
         let unit = units
             .iter()
             .find(|(size, _)| seconds > 0 && seconds.is_multiple_of(*size));
         let (size, name) = unit.unwrap_or(&(1, 's'));
-        serializer.collect_str(&format_args!("{}{name}", seconds / size))
+        write!(f, "{}{name}", seconds / size)
+    }
+}
+
+impl Serialize for Every {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
