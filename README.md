@@ -1,0 +1,211 @@
+# tuff
+
+Version control for Minecraft worlds. It works like git, but it knows what a region file is, so a
+backup every hour costs kilobytes instead of another copy of the world.
+
+```
+$ tuff commit -m "before the update"
+9192249222 420 files, 100 MB, 80.9 MB new
+$ tuff commit
+f4f409b9cd 499 files, 158 MB, 239 B new
+```
+
+Region files are taken apart into chunks. Chunks are stored as differences to their last version,
+and a chunk nobody touched is never stored twice. It does not matter which format the server uses,
+and a world can even change its format without being stored again.
+
+| format | |
+|---|---|
+| `.mca`, `.mcr` | gzip, zlib, lz4 and uncompressed chunks, `.mcc` files next to them |
+| `.linear` | versions 1 and 2 |
+| `.b_linear` | version 3 |
+
+Everything else, such as player data, plugin databases and configs, is stored too, in pieces that
+only change where the file changed. A region file tuff cannot read is kept byte for byte.
+
+## Numbers
+
+A busy survival server with `.b_linear` files, 56 files, two copies taken four minutes apart. The
+second one had about 1600 changed chunks.
+
+| | first backup | four minutes later |
+|---|---|---|
+| copy | 285 MB | 295 MB |
+| `tar` with zstd | about 275 MB | 275 MB |
+| tuff | 155 MB | 266 KB |
+| tuff after `gc --level 19` | 130 MB | |
+
+The first backup took under 6 seconds, the second one under a second. A 12 GB folder took half a
+minute and 320 MB of memory.
+
+## Install
+
+You need Linux, Rust 1.91 or newer and a C compiler.
+
+```
+cargo install --git https://github.com/altugcetin/tuff
+```
+
+Put the binary in `/usr/local/bin` if you want to use the service or push over ssh.
+
+## Start
+
+```
+cd /srv/smp
+tuff init --repo /mnt/backup/smp
+tuff commit
+```
+
+Without `--repo` the repository is the `.tuff` folder inside the server. That is fine for undoing
+mistakes, but it dies with the disk. Use one repository per server.
+
+```
+tuff status              what changed since the last snapshot
+tuff log                 all snapshots
+tuff diff HEAD~3         what changed in the last three, --chunks lists the chunks
+tuff ls HEAD world       files of a snapshot
+tuff cat HEAD ops.json   one file of a snapshot
+tuff tag event           name a snapshot, tagged ones are never pruned
+```
+
+A snapshot is written as `HEAD`, `HEAD~2`, the start of its id, a tag, or a time: `@2h` is the
+newest one that is at least two hours old, `@2026-12-25T14:00` works too.
+
+## Getting things back
+
+```
+tuff restore HEAD~2                                       the whole server
+tuff restore @1d world/level.dat plugins/LuckPerms        some files and folders
+tuff restore event world --blocks -200,40..150,300        only the chunks in this area
+tuff restore HEAD --to /tmp/old                           somewhere else
+```
+
+Stop the server first. tuff refuses to touch a world that is in use. It also saves the current
+state before it writes anything, so a restore can be undone with another restore. Files the
+snapshot does not have are deleted, except for the excluded ones.
+
+`--blocks` takes `x1,z1..x2,z2`, and `--chunks` takes the same in chunk coordinates. Terrain,
+entities and points of interest in that area go back together.
+
+Region files come back chunk for chunk with the same content, timestamps and compression type, but
+the file itself is packed again and may differ in size. All other files come back byte for byte.
+
+## Running servers
+
+You can back up a server while it runs. A region file that changes while it is being read is read
+again. What tuff cannot see is what the server still has in memory, so let it ask over rcon:
+
+```toml
+[rcon]
+address = "127.0.0.1:25575"
+password-file = "/srv/smp/rcon-password"
+```
+
+It then runs `save-off` and `save-all flush` before a snapshot and `save-on` after it, even when
+the backup fails. `before` and `after` change these commands. `wait` is the pause between saving
+and reading, `5s` unless you change it. Keep it above the flush delay of your server, which is 3
+seconds for `.b_linear`.
+
+Folia and its forks may not have `save-all`. tuff warns about it, and the snapshot is then as old
+as the last autosave. Lophine has a `save_all_command` setting to turn it on.
+
+Databases that are being written, like the SQLite files of some plugins, need a proper dump:
+
+```toml
+[hooks]
+before = ["sqlite3 plugins/Shop/shop.db '.backup shop-backup.db'"]
+after = ["rm -f shop-backup.db"]
+failed = ["curl -s -d \"$TUFF_ERROR\" https://ntfy.sh/my-server"]
+```
+
+Hooks run in the server folder. If a `before` hook fails there is no snapshot. `failed` is used by
+the daemon.
+
+## Running it all the time
+
+```
+tuff daemon
+```
+
+It takes snapshots, pushes them, deletes old ones and checks the repository once a week. There is
+a unit in `systemd/tuff@.service` for servers in `/srv`. Change the user in it, copy it to
+`/etc/systemd/system` and run `systemctl enable --now tuff@smp`.
+
+The settings are in `config.toml` in the repository. The daemon reads them again before every
+backup.
+
+```toml
+level = 6
+threads = 0
+exclude = ["session.lock", "*.tmp", "/logs", "/cache"]
+
+[keep]
+last = 24
+hourly = 48
+daily = 14
+weekly = 8
+monthly = 12
+yearly = 0
+
+[schedule]
+every = "1h"
+verify = "7d"
+prune = true
+```
+
+`threads = 0` uses half of the cores and at most 8. In `exclude`, a name without a slash matches
+everywhere and one with a slash starts at the server folder.
+
+`tuff prune` applies the keep rules by hand and `--dry-run` shows what would go. `tuff forget`
+deletes single snapshots, `tuff gc` frees their space.
+
+## Another machine
+
+```
+tuff remote offsite backup@box:/backup/smp --auto
+tuff push
+```
+
+This creates the repository on the other side, where tuff has to be installed as well. `--auto`
+lets the daemon push after every backup. An address can also be a folder, or
+`ssh://user@host:port/path`. Set `TUFF_SSH` to use another ssh command.
+
+Only what is missing is sent, and a push that breaks off goes on where it stopped. The other side
+checks every object before it keeps it and does not accept incomplete snapshots.
+
+There is no way to delete anything through a push. If the key of the game server can only run
+tuff, a stolen server cannot destroy its backups:
+
+```
+command="tuff serve /backup/smp",restrict ssh-ed25519 AAAA...
+```
+
+The other side has its own keep rules and cleans up by itself, for example with a daily
+`tuff -C /backup/smp prune`.
+
+When the server is gone:
+
+```
+tuff clone backup@box:/backup/smp /srv/smp
+```
+
+## When something breaks
+
+`tuff verify` reads the whole repository and compares checksums, `--data` also unpacks everything.
+If it finds damage, it lists the affected files. `tuff verify --repair` moves damaged packs aside
+and keeps what is still good. After that `tuff commit --rescan` stores again what the server still
+has, and a `tuff push` does the same for a damaged remote.
+
+A crash or a full disk during a backup leaves the older snapshots alone.
+
+`tuff commit` exits with 0 when all is well, with 3 when it saved a snapshot but could not read
+some files, and with 1 when there is no snapshot.
+
+## Building
+
+```
+cargo test
+TUFF_CORPUS=/path/to/worlds cargo test --release --test corpus -- --ignored
+```
+
+The second one reads every region file below a folder, packs it, unpacks it and compares.

@@ -56,12 +56,13 @@ impl Host {
         self.dir.path().join("smp")
     }
 
+    fn bare(&self, args: &[&str]) -> String {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tuff"));
+        output(command.arg("-C").arg(self.repo()).args(args))
+    }
+
     fn verify(&self) {
-        assert!(
-            self.at()
-                .tuff(&["verify", "--data"])
-                .contains(" 0 problems")
-        );
+        assert!(self.bare(&["verify", "--data"]).contains(" 0 problems"));
     }
 
     fn at(&self) -> Server {
@@ -265,6 +266,54 @@ fn pull_brings_snapshots_and_tags() {
     assert_eq!(copy.tuff(&["tag"]).lines().count(), 2);
     same_state(&server, &copy, "two");
     assert!(copy.tuff(&["verify", "--data"]).contains(" 0 problems"));
+}
+
+#[test]
+fn a_bare_repository_takes_care_of_itself() {
+    let (server, remote) = (Server::new(), Host::new());
+    remote.tuff(&server, &["remote", "offsite", "box:smp"]);
+    for turn in 1..=4 {
+        grow(&server, turn);
+    }
+    remote.tuff(&server, &["push"]);
+    let config = remote.repo().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let start = text.split_once("[keep]").unwrap().0;
+    let keep = "[keep]\nlast = 2\nhourly = 0\ndaily = 0\nweekly = 0\nmonthly = 0\n";
+    fs::write(&config, format!("{start}{keep}")).unwrap();
+    assert!(
+        remote
+            .bare(&["prune"])
+            .contains("deleted 2 snapshots, 2 left")
+    );
+    assert_eq!(remote.bare(&["log"]).lines().count(), 2);
+    assert_eq!(
+        remote.bare(&["cat", "HEAD", "world/level.dat"]),
+        "\0\0\0\u{4}"
+    );
+
+    let out = tempfile::tempdir().unwrap();
+    remote.bare(&["restore", "HEAD", "--to", out.path().to_str().unwrap()]);
+    assert_eq!(files(out.path()), files(&server.path("")));
+    for args in [
+        &["commit"][..],
+        &["status"],
+        &["daemon"],
+        &["restore", "HEAD"],
+        &["init"],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tuff"));
+        let out = command
+            .arg("-C")
+            .arg(remote.repo())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && errors(&out).contains("repository"),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]

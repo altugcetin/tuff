@@ -24,6 +24,7 @@ struct Daemon<'a> {
 }
 
 pub fn run(place: &Place, stop: Arc<AtomicBool>) -> Result<()> {
+    let world = place.world()?;
     let lock = File::create(place.repo.join("daemon.lock"))?;
     ensure!(
         lock.try_lock().is_ok(),
@@ -39,9 +40,9 @@ pub fn run(place: &Place, stop: Arc<AtomicBool>) -> Result<()> {
     drop(repo);
 
     let every = daemon.config.schedule.every;
-    println!("backing up {} every {every}", place.root.display());
+    println!("backing up {} every {every}", world.display());
     daemon.step("resuming the server", |daemon| {
-        job::recover(&daemon.config, &place.repo, &place.root)
+        job::recover(&daemon.config, &place.repo, world)
     });
     let mut next = match newest {
         Some(time) => time.saturating_add(every.0)?,

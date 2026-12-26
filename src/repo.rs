@@ -58,6 +58,8 @@ impl Place {
                 let link: Link = toml::from_str(&fs::read_to_string(&dir)?)
                     .with_context(|| format!("reading {}", dir.display()))?;
                 root.join(link.repo)
+            } else if Repo::exists(root) {
+                root.to_owned()
             } else {
                 continue;
             };
@@ -72,12 +74,22 @@ impl Place {
         )
     }
 
+    pub fn world(&self) -> Result<&Path> {
+        let dir = self.repo.display();
+        ensure!(
+            self.root != self.repo,
+            "{dir} is only a repository, there is no server in it"
+        );
+        Ok(&self.root)
+    }
+
     pub fn create(root: &Path, repo: Option<&Path>) -> Result<Self> {
         let root = root
             .canonicalize()
             .with_context(|| format!("opening {}", root.display()))?;
         let dir = root.join(DIR);
         ensure!(!dir.exists(), "{} exists already", dir.display());
+        ensure!(!Repo::exists(&root), "{} is a repository", root.display());
         let Some(repo) = repo else {
             Repo::init(&dir)?;
             return Ok(Self { root, repo: dir });
@@ -97,7 +109,7 @@ impl Place {
 
 impl Repo {
     pub fn exists(dir: &Path) -> bool {
-        dir.join("version").is_file()
+        dir.join("version").is_file() && dir.join("packs").is_dir()
     }
 
     pub fn init(dir: &Path) -> Result<()> {

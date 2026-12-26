@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
@@ -25,6 +25,7 @@ use crate::snapshot::Snapshot;
 use crate::store::Base;
 use crate::tree::{Entry, Meta, Node, Packing, Piece, Tree};
 
+const TICK: Duration = Duration::from_millis(100);
 const SETTLE: i64 = 2_000_000_000;
 const ATTEMPTS: u32 = 8;
 const ANVIL_HEADER: usize = 8192;
@@ -48,6 +49,15 @@ pub struct Progress {
     pub files: AtomicU64,
     pub size: AtomicU64,
     pub stop: Arc<AtomicBool>,
+}
+
+impl Progress {
+    pub fn sleep(&self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end && !self.stop.load(Ordering::Relaxed) {
+            thread::sleep(TICK.min(time));
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

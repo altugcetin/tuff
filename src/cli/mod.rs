@@ -232,7 +232,7 @@ fn commit(dir: &Path, message: String, tag: Option<String>, rescan: bool) -> Res
     let options = backup::Options { message, rescan };
     let (outcome, notes) = with_meter(
         || scanned(&progress),
-        || job::commit(&repo, &place.root, options, &progress),
+        || job::commit(&repo, place.world()?, options, &progress),
     )?;
     for note in &notes {
         eprintln!("warning: {note}");

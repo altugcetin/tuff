@@ -87,9 +87,10 @@ fn restore_in_place(
     area: Option<Area>,
     no_snapshot: bool,
 ) -> Result<()> {
+    let world = place.world()?;
     for path in paths {
-        restore::ensure_stopped(&place.root.join(path))?;
-        for lock in restore::worlds_around(&place.root, path) {
+        restore::ensure_stopped(&world.join(path))?;
+        for lock in restore::worlds_around(world, path) {
             restore::ensure_stopped(&lock)?;
         }
     }
@@ -111,7 +112,7 @@ fn restore_in_place(
         };
         let (outcome, notes) = with_meter(
             || scanned(&progress),
-            || backup::commit(&repo, &place.root, options, &progress),
+            || backup::commit(&repo, world, options, &progress),
         )?;
         let unread = matches!(&outcome, Outcome::Saved(_, saved) if !saved.unread.is_empty());
         ensure!(
@@ -135,14 +136,14 @@ fn restore_in_place(
             None => None,
         };
         if let Some(area) = area {
-            let count = restore::restore_area(&repo, &place.root, path, target, now, area)?;
+            let count = restore::restore_area(&repo, world, path, target, now, area)?;
             println!("restored {count} chunks");
             continue;
         }
         let restore = Restore {
             repo: &repo,
             ignore: Ignore::new(&repo.config.exclude)?,
-            root: &place.root,
+            root: world,
             removing: true,
         };
         report(&restore.run(path, target, now)?);

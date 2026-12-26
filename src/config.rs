@@ -64,6 +64,8 @@ pub struct Rcon {
     pub before: Vec<String>,
     #[serde(default = "save_on")]
     pub after: Vec<String>,
+    #[serde(default = "flush_time")]
+    pub wait: Every,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +130,10 @@ fn save_off() -> Vec<String> {
 
 fn save_on() -> Vec<String> {
     vec!["save-on".into()]
+}
+
+fn flush_time() -> Every {
+    Every(Duration::from_secs(5))
 }
 
 impl Config {

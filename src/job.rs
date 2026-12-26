@@ -28,7 +28,7 @@ pub fn commit(
 ) -> Result<(Outcome, Vec<String>)> {
     let mut pause = Pause::new(&repo.config, &repo.dir, root);
     let saved = pause
-        .begin()
+        .begin(progress)
         .and_then(|()| backup::commit(repo, root, options, progress));
     let ended = pause.end();
     let (outcome, mut notes) = saved?;
@@ -69,7 +69,7 @@ impl<'a> Pause<'a> {
         }
     }
 
-    fn begin(&mut self) -> Result<()> {
+    fn begin(&mut self, progress: &Progress) -> Result<()> {
         let hooks = &self.config.hooks;
         if self.config.rcon.is_some() || !hooks.before.is_empty() || !hooks.after.is_empty() {
             File::create(&self.marker)?.sync_all()?;
@@ -77,8 +77,10 @@ impl<'a> Pause<'a> {
         for command in &hooks.before {
             hook(self.root, command, &[])?;
         }
-        if let Some(rcon) = &self.config.rcon {
-            self.console(rcon, &rcon.before);
+        if let Some(rcon) = &self.config.rcon
+            && self.console(rcon, &rcon.before)
+        {
+            progress.sleep(rcon.wait.0);
         }
         Ok(())
     }
@@ -93,7 +95,7 @@ impl<'a> Pause<'a> {
         results.into_iter().collect()
     }
 
-    fn console(&mut self, rcon: &Rcon, commands: &[String]) {
+    fn console(&mut self, rcon: &Rcon, commands: &[String]) -> bool {
         let mut console = match Console::open(rcon) {
             Ok(console) => console,
             Err(error) => {
@@ -103,7 +105,7 @@ impl<'a> Pause<'a> {
                 if !refused {
                     self.notes.push(format!("rcon {}: {error:#}", rcon.address));
                 }
-                return;
+                return false;
             }
         };
         for command in commands {
@@ -119,6 +121,7 @@ impl<'a> Pause<'a> {
                 Err(error) => self.notes.push(format!("rcon {}: {error:#}", rcon.address)),
             }
         }
+        true
     }
 }
 

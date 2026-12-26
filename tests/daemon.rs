@@ -234,7 +234,8 @@ fn rcon_pauses_saving() {
     let (address, heard) = console("secret");
     server.write("password", b"secret\n");
     let file = server.path("password");
-    let text = format!("[rcon]\naddress = \"{address}\"\npassword-file = {file:?}\n");
+    let text =
+        format!("[rcon]\naddress = \"{address}\"\npassword-file = {file:?}\nwait = \"0s\"\n");
     server.append_config(&text);
     let out = server.command(&["commit"]).output().unwrap();
     assert_eq!(errors(&out), "");

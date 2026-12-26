@@ -17,11 +17,12 @@ use crate::tree::{Entry, Node};
 
 pub fn status(dir: &Path, revision: &str, chunks: bool) -> Result<()> {
     let (place, repo) = open(dir, Access::Read)?;
+    let world = place.world()?;
     let (id, head) = repo.resolve(revision)?;
     let progress = Progress::default();
     let mut scan = with_meter(
         || scanned(&progress),
-        || backup::scan(&repo, &place.root, Some(&head), false, true, &progress),
+        || backup::scan(&repo, world, Some(&head), false, true, &progress),
     )?;
     for note in &scan.notes {
         eprintln!("warning: {note}");
@@ -39,7 +40,7 @@ pub fn status(dir: &Path, revision: &str, chunks: bool) -> Result<()> {
         else {
             return Ok(None);
         };
-        let Ok((_, now)) = format.decode(&fs::read(place.root.join(&change.path))?) else {
+        let Ok((_, now)) = format.decode(&fs::read(world.join(&change.path))?) else {
             return Ok(None);
         };
         let then = content::region(&repo.store, groups, |_| true)?;
