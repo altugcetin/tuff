@@ -88,7 +88,11 @@ snapshot does not have are deleted, except for the excluded ones.
 entities and points of interest in that area go back together.
 
 Region files come back chunk for chunk with the same content, timestamps and compression type, but
-the file itself is packed again and may differ in size. All other files come back byte for byte.
+the file itself is packed again and may differ in size. All other files come back byte for byte,
+with their owner, mode and modification time. Extended attributes and hard links are not kept.
+
+A link is saved as a link. If your world folder is a link to another disk, tuff warns about it, and
+you should run `tuff init` in the real folder.
 
 ## Running servers
 

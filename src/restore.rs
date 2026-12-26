@@ -1,18 +1,18 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Write};
-use std::os::unix::fs::{PermissionsExt, lchown, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
+use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 use rustix::process::{Flock, FlockType, fcntl_getlk, geteuid};
 
 use crate::config::Ignore;
 use crate::content;
-use crate::fsutil::write_atomic;
+use crate::fsutil::{remove_if_exists, write_atomic};
 use crate::id::Id;
 use crate::region::{CHUNKS, Container, Format, Region};
 use crate::repo::{DIR, Repo};
@@ -46,7 +46,7 @@ impl Restore<'_> {
         pool.install(|| match &target {
             Some(target) => {
                 if let Some(parent) = path.parent() {
-                    fs::create_dir_all(self.root.join(parent))?;
+                    create_dirs(self.root, parent)?;
                 }
                 self.put(path, target, current.as_ref(), &counts)
             }
@@ -202,24 +202,42 @@ fn write_file(path: &Path, fill: impl FnOnce(&mut BufWriter<File>) -> Result<()>
     })
 }
 
+fn create_dirs(root: &Path, path: &Path) -> Result<()> {
+    let full = root.join(path);
+    if full.is_dir() {
+        return Ok(());
+    }
+    let parent = path.parent().context("no parent folder")?;
+    create_dirs(root, parent)?;
+    fs::create_dir(&full).with_context(|| format!("creating {}", full.display()))?;
+    let above = fs::metadata(root.join(parent))?;
+    apply_owner(&full, above.uid(), above.gid())
+}
+
+fn apply_owner(path: &Path, uid: u32, gid: u32) -> Result<()> {
+    if geteuid().is_root() {
+        lchown(path, Some(uid), Some(gid))?;
+    }
+    Ok(())
+}
+
 fn apply_meta(path: &Path, entry: &Entry) -> Result<()> {
     if entry.name.is_empty() {
         return Ok(());
     }
-    if geteuid().is_root() {
-        lchown(path, Some(entry.meta.uid), Some(entry.meta.gid))?;
+    apply_owner(path, entry.meta.uid, entry.meta.gid)?;
+    if !matches!(entry.node, Node::Link(_)) {
+        fs::set_permissions(path, fs::Permissions::from_mode(entry.meta.mode))?;
     }
-    if matches!(entry.node, Node::Link(_)) {
-        return Ok(());
-    }
-    let since = Duration::from_nanos(entry.meta.mtime.unsigned_abs());
-    let modified = if entry.meta.mtime < 0 {
-        SystemTime::UNIX_EPOCH - since
-    } else {
-        SystemTime::UNIX_EPOCH + since
+    let time = Timespec {
+        tv_sec: entry.meta.mtime.div_euclid(1_000_000_000),
+        tv_nsec: entry.meta.mtime.rem_euclid(1_000_000_000) as _,
     };
-    File::open(path)?.set_times(FileTimes::new().set_modified(modified))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(entry.meta.mode))?;
+    let times = Timestamps {
+        last_access: time,
+        last_modification: time,
+    };
+    utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW)?;
     Ok(())
 }
 
@@ -254,6 +272,11 @@ impl Area {
         })
     }
 
+    fn contains(&self, x: i64, z: i64) -> bool {
+        (i64::from(self.from.0)..=i64::from(self.to.0)).contains(&x)
+            && (i64::from(self.from.1)..=i64::from(self.to.1)).contains(&z)
+    }
+
     fn within(&self, name: &OsStr) -> Vec<usize> {
         let Some((x, z)) = position(name) else {
             return Vec::new();
@@ -261,10 +284,18 @@ impl Area {
         let inside = |index: &usize| {
             let x = i64::from(x) * 32 + (index % 32) as i64;
             let z = i64::from(z) * 32 + (index / 32) as i64;
-            (i64::from(self.from.0)..=i64::from(self.to.0)).contains(&x)
-                && (i64::from(self.from.1)..=i64::from(self.to.1)).contains(&z)
+            self.contains(x, z)
         };
         (0..CHUNKS).filter(inside).collect()
+    }
+
+    fn holds_external(&self, name: &OsStr) -> bool {
+        let parse = || {
+            let name = name.to_str()?.strip_prefix("c.")?;
+            let (x, z) = name.strip_suffix(".mcc")?.split_once('.')?;
+            Some(self.contains(x.parse().ok()?, z.parse().ok()?))
+        };
+        parse().unwrap_or(false)
     }
 }
 
@@ -306,10 +337,26 @@ pub fn restore_area(
             .try_reduce(|| 0, |a, b| Ok(a + b));
     }
 
-    let wanted = area.within(path.file_name().unwrap_or_default());
+    let name = path.file_name().unwrap_or_default();
+    if area.holds_external(name) {
+        let full = root.join(path);
+        match &target {
+            Some(entry) => {
+                create_dirs(root, path.parent().unwrap_or(path))?;
+                write_file(&full, |out| content::write(&repo.store, &entry.node, out))?;
+                apply_meta(&full, entry)?;
+            }
+            None => {
+                remove_if_exists(&full)?;
+            }
+        }
+        return Ok(0);
+    }
+    let wanted = area.within(name);
     if wanted.is_empty() {
         return Ok(0);
     }
+    let meta = current.as_ref().or(target.as_ref()).map(|entry| entry.meta);
     let restore = || -> Result<usize> {
         let load = |entry: Option<Entry>| -> Result<Option<(Container, Region)>> {
             match entry.map(|entry| entry.node) {
@@ -347,10 +394,13 @@ pub fn restore_area(
         }
         if changed > 0
             && let Some(container) = container
+            && let Some(meta) = meta
         {
             let full = root.join(path);
-            fs::create_dir_all(full.parent().unwrap_or(root))?;
+            create_dirs(root, path.parent().unwrap_or(path))?;
             write_atomic(&full, &container.encode(&now)?)?;
+            apply_owner(&full, meta.uid, meta.gid)?;
+            fs::set_permissions(&full, fs::Permissions::from_mode(meta.mode))?;
         }
         Ok(changed)
     };
@@ -386,7 +436,7 @@ pub fn worlds_around(root: &Path, path: &Path) -> Vec<PathBuf> {
 }
 
 fn holder(lock: &Path) -> Result<Option<i32>> {
-    let file = File::options().read(true).write(true).open(lock)?;
+    let file = File::open(lock).with_context(|| format!("opening {}", lock.display()))?;
     let held = fcntl_getlk(&file, &Flock::from(FlockType::WriteLock))?;
     Ok(held.map(|held| held.pid.map_or(0, |pid| pid.as_raw_nonzero().get())))
 }
@@ -415,6 +465,13 @@ mod tests {
         assert_eq!(area.within("r.-1.0.linear".as_ref()), [31]);
         assert!(area.within("r.5.5.mca".as_ref()).is_empty());
         assert!(area.within("level.dat".as_ref()).is_empty());
+        for (name, held) in [
+            ("c.-1.0.mcc", true),
+            ("c.1.0.mcc", false),
+            ("c.0.mcc", false),
+        ] {
+            assert_eq!(area.holds_external(name.as_ref()), held);
+        }
         assert_eq!(
             area.within("r.2147483647.0.mca".as_ref()),
             Vec::<usize>::new()

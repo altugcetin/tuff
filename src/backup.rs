@@ -253,6 +253,14 @@ impl Scanner<'_> {
         }
         if kind.is_symlink() {
             let target = fs::read_link(path).map_err(Unreadable)?;
+            if let Ok(real) = path.canonicalize()
+                && real.is_dir()
+                && !real.starts_with(self.root)
+            {
+                let short = path.strip_prefix(self.root)?.display();
+                let note = format!("{short}: only the link is saved, not {}", real.display());
+                self.notes.lock().unwrap().push(note);
+            }
             return Ok(Some((meta(&stat), Node::Link(target.into_os_string()))));
         }
         if !kind.is_file() {

@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 use common::*;
@@ -239,4 +240,69 @@ fn ls_and_cat_read_a_snapshot() {
             .fails(&["cat", "HEAD", "nope"])
             .contains("no nope in HEAD")
     );
+}
+
+#[test]
+fn rolled_back_regions_keep_their_mode() {
+    let server = Server::new();
+    server.region(PATH, &BLINEAR, &region(0, 0));
+    server.commit();
+    server.region(PATH, &BLINEAR, &region(0, 1));
+    fs::set_permissions(server.path(PATH), fs::Permissions::from_mode(0o640)).unwrap();
+    server.tuff(&["restore", "HEAD", "--chunks", "1,1"]);
+    assert_eq!(mode(&server, PATH), 0o640);
+}
+
+#[test]
+fn unreadable_modes_come_back() {
+    let server = Server::new();
+    server.write("a", b"1");
+    fs::create_dir(server.path("sub")).unwrap();
+    server.write("sub/b", b"1");
+    fs::set_permissions(server.path("sub"), fs::Permissions::from_mode(0o750)).unwrap();
+    server.commit();
+    fs::set_permissions(server.path("a"), fs::Permissions::from_mode(0o200)).unwrap();
+    fs::remove_dir_all(server.path("sub")).unwrap();
+    server.tuff(&["restore", "HEAD", "--no-snapshot"]);
+    assert_eq!((mode(&server, "a"), mode(&server, "sub")), (0o644, 0o750));
+}
+
+fn mode(server: &Server, path: &str) -> u32 {
+    fs::metadata(server.path(path))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[test]
+fn oversized_chunks_bring_their_file() {
+    let server = Server::new();
+    let mut world = region(2, 0);
+    let path = "world/region/r.0.0.mca";
+    world.insert(1, 5, 0x82, Vec::new());
+    server.region(path, &containers()[0].1, &world);
+    server.write("world/region/c.1.0.mcc", b"huge");
+    server.write("world/region/c.9.0.mcc", b"old");
+    server.commit();
+    touch(&mut world, 1, 2, 3);
+    world.insert(2, 5, 0x82, Vec::new());
+    server.region(path, &containers()[0].1, &world);
+    fs::remove_file(server.path("world/region/c.1.0.mcc")).unwrap();
+    server.write("world/region/c.2.0.mcc", b"later");
+    server.write("world/region/c.9.0.mcc", b"kept");
+    server.tuff(&["restore", "HEAD", "--chunks", "1,0..2,0"]);
+    assert_eq!(server.read("world/region/c.1.0.mcc"), b"huge");
+    assert!(!server.path("world/region/c.2.0.mcc").exists());
+    assert_eq!(server.read("world/region/c.9.0.mcc"), b"kept");
+    assert_eq!(server.load(path).chunk(1).unwrap().scheme, 0x82);
+}
+
+#[test]
+fn a_linked_world_is_pointed_out() {
+    let server = Server::new();
+    let disk = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(disk.path(), server.path("world")).unwrap();
+    let out = server.command(&["commit"]).output().unwrap();
+    assert!(errors(&out).contains("world: only the link is saved"));
 }
