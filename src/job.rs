@@ -2,45 +2,68 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use jiff::Timestamp;
 
 use crate::backup::{self, Options, Outcome, Progress};
 use crate::config::{Config, Rcon};
 use crate::fsutil::remove_if_exists;
 use crate::rcon::Console;
-use crate::repo::Repo;
+use crate::repo::{Repo, Source};
 
 const MARKER: &str = "paused";
 
 struct Pause<'a> {
     config: &'a Config,
-    root: &'a Path,
+    source: &'a Source,
     marker: PathBuf,
     notes: Vec<String>,
 }
 
+pub type Saved = Result<(Outcome, Vec<String>)>;
+
 pub fn commit(
     repo: &Repo,
-    root: &Path,
-    options: Options,
+    sources: &[Source],
+    mut options: Options,
     progress: &Progress,
-) -> Result<(Outcome, Vec<String>)> {
-    let mut pause = Pause::new(&repo.config, &repo.dir, root);
-    let saved = pause
-        .begin(progress)
-        .and_then(|()| backup::commit(repo, root, options, progress));
-    let ended = pause.end();
-    let (outcome, mut notes) = saved?;
-    pause.notes.append(&mut notes);
-    if let Err(error) = ended {
-        pause.notes.push(format!("{error:#}"));
+) -> Vec<Saved> {
+    let mut pauses: Vec<_> = sources
+        .iter()
+        .map(|source| Pause::new(&repo.config, &repo.dir, source))
+        .collect();
+    let begun: Vec<_> = thread::scope(|scope| {
+        let threads: Vec<_> = pauses
+            .iter_mut()
+            .map(|pause| scope.spawn(move || pause.begin(progress)))
+            .collect();
+        let results = threads.into_iter().map(|thread| thread.join().unwrap());
+        results.collect()
+    });
+    let waits = begun.iter().flatten().max();
+    progress.sleep(waits.copied().unwrap_or_default());
+    if sources.len() > 1 {
+        options.time = Some(Timestamp::now());
     }
-    Ok((outcome, pause.notes))
+
+    let finish = |(mut pause, begun): (Pause, Result<Duration>)| {
+        let saved = begun.and_then(|_| backup::commit(repo, pause.source, &options, progress));
+        let ended = pause.end();
+        let (outcome, mut notes) = saved?;
+        pause.notes.append(&mut notes);
+        if let Err(error) = ended {
+            pause.notes.push(format!("{error:#}"));
+        }
+        Ok((outcome, pause.notes))
+    };
+    pauses.into_iter().zip(begun).map(finish).collect()
 }
 
-pub fn recover(config: &Config, repo: &Path, root: &Path) -> Result<()> {
-    let mut pause = Pause::new(config, repo, root);
+pub fn recover(config: &Config, repo: &Path, source: &Source) -> Result<()> {
+    let mut pause = Pause::new(config, repo, source);
     if pause.marker.exists() {
         pause.end()?;
     }
@@ -60,37 +83,50 @@ pub fn hook(root: &Path, command: &str, vars: &[(&str, &str)]) -> Result<()> {
 }
 
 impl<'a> Pause<'a> {
-    fn new(config: &'a Config, repo: &Path, root: &'a Path) -> Self {
+    fn new(config: &'a Config, repo: &Path, source: &'a Source) -> Self {
+        let marker = match &source.shard {
+            Some(shard) => format!("{MARKER}-{shard}"),
+            None => MARKER.to_owned(),
+        };
         Self {
             config,
-            root,
-            marker: repo.join(MARKER),
+            source,
+            marker: repo.join(marker),
             notes: Vec::new(),
         }
     }
 
-    fn begin(&mut self, progress: &Progress) -> Result<()> {
+    fn rcon(&self) -> Option<&'a Rcon> {
+        self.config.rcon(self.source.shard.as_deref())
+    }
+
+    fn hook(&self, command: &str) -> Result<()> {
+        let shard = self.source.shard.as_deref().unwrap_or_default();
+        hook(&self.source.root, command, &[("TUFF_SHARD", shard)])
+    }
+
+    fn begin(&mut self, progress: &Progress) -> Result<Duration> {
         let hooks = &self.config.hooks;
-        if self.config.rcon.is_some() || !hooks.before.is_empty() || !hooks.after.is_empty() {
+        if self.rcon().is_some() || !hooks.before.is_empty() || !hooks.after.is_empty() {
             File::create(&self.marker)?.sync_all()?;
         }
         for command in &hooks.before {
-            hook(self.root, command, &[])?;
+            self.hook(command)?;
         }
-        if let Some(rcon) = &self.config.rcon
+        if let Some(rcon) = self.rcon()
             && self.console(rcon, &rcon.before, progress)
         {
-            progress.sleep(rcon.wait.0);
+            return Ok(rcon.wait.0);
         }
-        Ok(())
+        Ok(Duration::ZERO)
     }
 
     fn end(&mut self) -> Result<()> {
-        if let Some(rcon) = &self.config.rcon {
+        if let Some(rcon) = self.rcon() {
             self.console(rcon, &rcon.after, &Progress::default());
         }
         let hooks = self.config.hooks.after.iter();
-        let results: Vec<_> = hooks.map(|command| hook(self.root, command, &[])).collect();
+        let results: Vec<_> = hooks.map(|command| self.hook(command)).collect();
         remove_if_exists(&self.marker)?;
         results.into_iter().collect()
     }
@@ -125,11 +161,11 @@ impl<'a> Pause<'a> {
     }
 }
 
-pub fn read_time(path: &Path) -> Option<jiff::Timestamp> {
+pub fn read_time(path: &Path) -> Option<Timestamp> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-pub fn write_time(path: &Path, time: jiff::Timestamp) -> Result<()> {
+pub fn write_time(path: &Path, time: Timestamp) -> Result<()> {
     crate::fsutil::write_atomic(path, format!("{time}\n").as_bytes())
         .with_context(|| format!("writing {}", path.display()))
 }

@@ -8,7 +8,7 @@ use clap::Args;
 use super::{inside, scanned, watched_progress, with_meter};
 use crate::backup::{self, Options, Outcome};
 use crate::config::Ignore;
-use crate::repo::{Access, Place, Repo};
+use crate::repo::{Access, Place};
 use crate::restore::{self, Area, Restore};
 use crate::snapshot::Size;
 
@@ -54,7 +54,7 @@ pub fn restore(dir: &Path, args: RestoreArgs) -> Result<()> {
     }
     match args.to {
         Some(to) => {
-            let repo = Repo::open(&place.repo, Access::Read)?;
+            let repo = place.open(Access::Read)?;
             let tree = repo.resolve(&args.revision)?.1.tree;
             fs::create_dir_all(&to)?;
             let to = to.canonicalize()?;
@@ -94,8 +94,14 @@ fn restore_in_place(
             restore::ensure_stopped(&lock)?;
         }
     }
-    let repo = Repo::open(&place.repo, Access::Write)?;
+    let repo = place.open(Access::Write)?;
     let (id, wanted) = repo.resolve(revision)?;
+    if let Some(shard) = &wanted.shard {
+        ensure!(
+            wanted.shard == repo.shard,
+            "{revision} is from shard {shard}, use --to to look at it"
+        );
+    }
     for path in paths {
         if restore::find(&repo, wanted.tree, path)?.is_none() {
             bail!("no {} in {}", path.display(), id.short());
@@ -108,11 +114,12 @@ fn restore_in_place(
         let progress = watched_progress()?;
         let options = Options {
             message: format!("before restoring {}", id.short()),
-            rescan: false,
+            ..Options::default()
         };
+        let source = repo.source(world);
         let (outcome, notes) = with_meter(
             || scanned(&progress),
-            || backup::commit(&repo, world, options, &progress),
+            || backup::commit(&repo, &source, &options, &progress),
         )?;
         let unread = matches!(&outcome, Outcome::Saved(_, saved) if !saved.unread.is_empty());
         ensure!(

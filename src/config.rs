@@ -9,12 +9,16 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::fsutil::write_atomic;
+use crate::repo::check_tag;
+use crate::shard::{Share, Span};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub level: i32,
     pub threads: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shard: Option<String>,
     pub exclude: Vec<String>,
     pub keep: Keep,
     pub schedule: Schedule,
@@ -22,7 +26,46 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rcon: Option<Rcon>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub shards: BTreeMap<String, Shard>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub remotes: BTreeMap<String, Remote>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Shard {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Span::is_open")]
+    pub x: Span,
+    #[serde(skip_serializing_if = "Span::is_open")]
+    pub z: Span,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worlds: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trim: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rcon: Option<Rcon>,
+}
+
+impl Shard {
+    pub fn new(folder: Option<PathBuf>, share: Share) -> Self {
+        Self {
+            folder,
+            x: share.x,
+            z: share.z,
+            worlds: share.worlds,
+            ..Self::default()
+        }
+    }
+
+    pub fn share(&self) -> Share {
+        Share {
+            x: self.x,
+            z: self.z,
+            worlds: self.worlds.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,11 +134,13 @@ impl Default for Config {
         Self {
             level: 6,
             threads: 0,
+            shard: None,
             exclude: exclude.map(String::from).to_vec(),
             keep: Keep::default(),
             schedule: Schedule::default(),
             hooks: Hooks::default(),
             rcon: None,
+            shards: BTreeMap::new(),
             remotes: BTreeMap::new(),
         }
     }
@@ -149,9 +194,19 @@ impl Config {
     fn check(&self) -> Result<()> {
         ensure!((1..=22).contains(&self.level), "level must be 1 to 22");
         ensure!(!self.schedule.every.0.is_zero(), "every must not be zero");
-        if let Some(rcon) = &self.rcon {
+        let shards = self.shards.values().map(|shard| &shard.rcon);
+        for rcon in shards.chain([&self.rcon]).flatten() {
             let given = rcon.password.is_some() != rcon.password_file.is_some();
             ensure!(given, "rcon needs either password or password-file");
+        }
+        for name in self.shards.keys().chain(&self.shard) {
+            check_tag(name).with_context(|| format!("{name:?} cannot be a shard"))?;
+        }
+        for (name, shard) in &self.shards {
+            let share = shard.share();
+            share.claim().with_context(|| format!("shard {name}"))?;
+            let limited = !shard.trim || !share.is_open();
+            ensure!(limited, "shard {name} needs x or z to be trimmed");
         }
         Ignore::new(&self.exclude)?;
         Ok(())
@@ -163,17 +218,42 @@ impl Config {
             !config.remotes.contains_key(name),
             "remote {name} exists already"
         );
-        let table = BTreeMap::from([(name, &remote)]);
-        let added = toml::to_string(&BTreeMap::from([("remotes", table)]))?;
+        let added = table("remotes", name, &remote)?;
+        config.remotes.insert(name.to_owned(), remote);
+        config.append(path, &added)
+    }
+
+    pub fn add_shard(path: &Path, name: &str, shard: Shard) -> Result<()> {
+        let mut config = Self::load(path)?;
+        if let Some(known) = config.shards.get(name) {
+            let same = known.folder == shard.folder;
+            ensure!(same, "shard {name} belongs to another folder already");
+            return Ok(());
+        }
+        let added = table("shards", name, &shard)?;
+        config.shards.insert(name.to_owned(), shard);
+        config.check()?;
+        config.append(path, &added)
+    }
+
+    fn append(&self, path: &Path, added: &str) -> Result<()> {
         let text = format!("{}\n\n{added}", fs::read_to_string(path)?.trim_end());
         let written: Self = toml::from_str(&text)?;
-        config.remotes.insert(name.to_owned(), remote);
         ensure!(
-            written == config,
-            "add the remote to {} by hand",
+            written == *self,
+            "add this to {} by hand:\n{added}",
             path.display()
         );
         write_atomic(path, text.as_bytes())
+    }
+
+    pub fn share(&self, shard: Option<&str>) -> Option<Share> {
+        Some(self.shards.get(shard?)?.share())
+    }
+
+    pub fn rcon(&self, shard: Option<&str>) -> Option<&Rcon> {
+        let own = shard.and_then(|name| self.shards.get(name)?.rcon.as_ref());
+        own.or(self.rcon.as_ref())
     }
 
     pub fn threads(&self) -> usize {
@@ -185,6 +265,11 @@ impl Config {
             threads => threads,
         }
     }
+}
+
+fn table(kind: &str, name: &str, value: &impl Serialize) -> Result<String> {
+    let entry = BTreeMap::from([(name, value)]);
+    Ok(toml::to_string(&BTreeMap::from([(kind, entry)]))?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +365,12 @@ mod tests {
             [rcon]
             address = "127.0.0.1:25575"
             password-file = "/run/secrets/rcon"
+            [shards.north]
+            z = "..-1"
+            trim = true
+            [shards.north.rcon]
+            address = "127.0.0.1:25576"
+            password = "x"
             [remotes.offsite]
             url = "backup@host:worlds"
             auto = true
@@ -288,6 +379,11 @@ mod tests {
         config.check().unwrap();
         assert_eq!(config.schedule.every.0, Duration::from_secs(900));
         assert_eq!((config.keep.daily, config.keep.last), (3, 24));
+        let address = |shard| config.rcon(shard).unwrap().address.as_str();
+        assert_eq!(address(None), "127.0.0.1:25575");
+        assert_eq!(address(Some("south")), "127.0.0.1:25575");
+        assert_eq!(address(Some("north")), "127.0.0.1:25576");
+        assert_eq!(config.share(Some("north")).unwrap().z.to_string(), "..-1");
         assert_eq!(config.rcon.unwrap().after, ["save-on"]);
         assert!(config.remotes["offsite"].auto);
     }
@@ -301,6 +397,10 @@ mod tests {
             "[schedule]\nevery = \"soon\"",
             "[rcon]\naddress = \"a:1\"",
             "exclude = [\"a[\"]",
+            "[shards.a]\ntrim = true",
+            "[shards.a]\nx = \"5\"",
+            "[shards.a]\nworlds = [\"a[\"]",
+            "[shards.\"a b\"]\nx = \"0..\"",
         ] {
             let config = toml::from_str::<Config>(text).map_err(anyhow::Error::from);
             assert!(config.and_then(|config| config.check()).is_err(), "{text}");

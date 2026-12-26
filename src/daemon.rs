@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use crate::backup::{Options, Outcome, Progress};
 use crate::config::Config;
 use crate::remote;
-use crate::repo::{Access, Place, Repo};
+use crate::repo::{Access, Place, Repo, Source};
 use crate::snapshot::Size;
 use crate::sync::Mode;
 use crate::{gc, job, prune, verify};
@@ -19,33 +19,42 @@ const TICK: Duration = Duration::from_secs(1);
 
 struct Daemon<'a> {
     place: &'a Place,
+    sources: Vec<Source>,
     config: Config,
     stop: Arc<AtomicBool>,
 }
 
 pub fn run(place: &Place, stop: Arc<AtomicBool>) -> Result<()> {
-    let world = place.world()?;
-    let lock = File::create(place.repo.join("daemon.lock"))?;
-    ensure!(
-        lock.try_lock().is_ok(),
-        "a daemon is running for this repository already"
-    );
-    let repo = Repo::open(&place.repo, Access::Read)?;
-    let newest = repo.snapshots()?.pop().map(|(_, snapshot)| snapshot.time);
+    let name = match &place.shard {
+        Some(shard) => format!("daemon-{shard}.lock"),
+        None => "daemon.lock".to_owned(),
+    };
+    let lock = File::create(place.repo.join(name))?;
+    ensure!(lock.try_lock().is_ok(), "a daemon is running here already");
+    let repo = place.open(Access::Read)?;
+    let sources = place.sources(&repo.config)?;
+    let mut newest = Vec::new();
+    for source in &sources {
+        let last = repo.history(source.shard.as_deref())?.pop();
+        newest.push(last.map(|(_, snapshot)| snapshot.time));
+    }
     let mut daemon = Daemon {
         place,
+        sources,
         config: repo.config.clone(),
         stop,
     };
     drop(repo);
 
     let every = daemon.config.schedule.every;
-    println!("backing up {} every {every}", world.display());
-    daemon.step("resuming the server", |daemon| {
-        job::recover(&daemon.config, &place.repo, world)
-    });
-    let mut next = match newest {
-        Some(time) => time.saturating_add(every.0)?,
+    for source in &daemon.sources {
+        println!("backing up {} every {every}", source.root.display());
+        daemon.step("resuming the server", |daemon| {
+            job::recover(&daemon.config, &place.repo, source)
+        });
+    }
+    let mut next = match newest.into_iter().min().flatten() {
+        Some(time) => daemon.after(time)?,
         None => Timestamp::now(),
     };
     while !daemon.stopped() {
@@ -56,7 +65,7 @@ pub fn run(place: &Place, stop: Arc<AtomicBool>) -> Result<()> {
             thread::sleep(TICK);
             continue;
         }
-        next = now.saturating_add(every)?;
+        next = daemon.after(now)?;
         daemon.cycle();
     }
     Ok(())
@@ -65,6 +74,16 @@ pub fn run(place: &Place, stop: Arc<AtomicBool>) -> Result<()> {
 impl Daemon<'_> {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    fn after(&self, time: Timestamp) -> Result<Timestamp> {
+        let every = self.config.schedule.every.0;
+        if self.sources.iter().all(|source| source.shard.is_none()) {
+            return Ok(time.saturating_add(every)?);
+        }
+        let every = i64::try_from(every.as_secs())?;
+        let turns = time.as_second().div_euclid(every) + 1;
+        Ok(Timestamp::from_second(turns.saturating_mul(every))?)
     }
 
     fn step(&self, name: &str, work: impl FnOnce(&Self) -> Result<()>) {
@@ -87,11 +106,14 @@ impl Daemon<'_> {
     fn cycle(&mut self) {
         let mut fresh = None;
         self.step("reading the settings", |daemon| {
-            fresh = Some(Config::load(&daemon.place.repo.join("config.toml"))?);
+            let config = Config::load(&daemon.place.repo.join("config.toml"))?;
+            fresh = Some((daemon.place.sources(&config)?, config));
             Ok(())
         });
-        let Some(config) = fresh else { return };
-        self.config = config;
+        let Some((sources, config)) = fresh else {
+            return;
+        };
+        (self.sources, self.config) = (sources, config);
 
         self.step("commit", Self::commit);
         for (name, remote) in &self.config.remotes {
@@ -112,18 +134,29 @@ impl Daemon<'_> {
             stop: Arc::clone(&self.stop),
             ..Progress::default()
         };
-        let (outcome, notes) = job::commit(&repo, &self.place.root, Options::default(), &progress)?;
-        for note in notes {
-            eprintln!("warning: {note}");
-        }
-        match outcome {
-            Outcome::Saved(id, snapshot) => {
-                println!("saved {} {snapshot}", id.short());
-                let unread = snapshot.unread.len();
-                ensure!(unread == 0, "{unread} files could not be read");
+        let mut failed = Vec::new();
+        let results = job::commit(&repo, &self.sources, Options::default(), &progress);
+        for (source, result) in self.sources.iter().zip(results) {
+            let name = source.label();
+            match result {
+                Ok((outcome, notes)) => {
+                    for note in notes {
+                        eprintln!("warning: {name}{note}");
+                    }
+                    let Outcome::Saved(id, snapshot) = outcome else {
+                        println!("{name}nothing changed");
+                        continue;
+                    };
+                    println!("{name}saved {} {snapshot}", id.short());
+                    if !snapshot.unread.is_empty() {
+                        let unread = snapshot.unread.len();
+                        failed.push(format!("{name}{unread} files could not be read"));
+                    }
+                }
+                Err(error) => failed.push(format!("{name}{error:#}")),
             }
-            Outcome::Unchanged(_) => println!("nothing changed"),
         }
+        ensure!(failed.is_empty(), "{}", failed.join(", "));
         Ok(())
     }
 

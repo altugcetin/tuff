@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -8,9 +9,9 @@ use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
 use crate::id::{Id, IdSet};
-use crate::repo::Repo;
-use crate::snapshot::Size;
-use crate::sync::{self, IDS, Link, Listing, Message, Mode};
+use crate::repo::{self, Repo};
+use crate::snapshot::{Size, Snapshot};
+use crate::sync::{self, IDS, Link, Listed, Listing, Message, Mode};
 use crate::walk::Marks;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -163,8 +164,19 @@ impl Remote {
         })
     }
 
-    pub fn snapshots(&self) -> usize {
-        self.theirs.snapshots.len()
+    pub fn snapshots(&self) -> &[Listed] {
+        &self.theirs.snapshots
+    }
+
+    pub fn read(&mut self, id: &Id) -> Result<(Snapshot, String)> {
+        let Message::Snapshot(text) = self.link.ask(&Message::Read(*id))? else {
+            bail!("the remote answers strangely");
+        };
+        ensure!(
+            Id::of(text.as_bytes()) == *id,
+            "snapshot {id} arrived damaged"
+        );
+        Ok((repo::parse_snapshot(&text)?, text))
     }
 
     fn close(self) -> Result<()> {
@@ -203,8 +215,10 @@ impl Remote {
                 .into_iter()
                 .filter(|id| !known.contains(id));
             self.send(repo, new.collect(), &mut report)?;
-            for (id, _) in ours.snapshots.iter().filter(|(id, _)| chosen.contains(id)) {
-                self.send_snapshot(repo, id, &mut report)?;
+            for Listed { id, .. } in &ours.snapshots {
+                if chosen.contains(id) {
+                    self.send_snapshot(repo, id, &mut report)?;
+                }
             }
         }
 
@@ -273,19 +287,20 @@ impl Remote {
 
     pub fn pull(&mut self, repo: &Repo, all: bool) -> Result<Report> {
         let ours = Listing::of(repo)?;
-        let chosen = choose(&self.theirs, &ours, all);
+        let mut chosen = choose(&self.theirs, &ours, all);
+        let mut wanted = Vec::new();
+        for Listed { id, shard, .. } in &self.theirs.snapshots {
+            if repo.shard.is_some() && repo.shard != *shard {
+                chosen.remove(id);
+            } else if chosen.contains(id) {
+                wanted.push(*id);
+            }
+        }
         let mut report = Report::default();
         let mut texts = Vec::new();
-        let snapshots = self.theirs.snapshots.iter();
-        for (id, _) in snapshots.filter(|(id, _)| chosen.contains(id)) {
-            let Message::Snapshot(text) = self.link.ask(&Message::Read(*id))? else {
-                bail!("the remote answers strangely");
-            };
-            ensure!(
-                Id::of(text.as_bytes()) == *id,
-                "snapshot {id} arrived damaged"
-            );
-            texts.push((crate::repo::parse_snapshot(&text)?.tree, text));
+        for id in &wanted {
+            let (snapshot, text) = self.read(id)?;
+            texts.push((snapshot.tree, text));
         }
 
         let pool = rayon::ThreadPoolBuilder::new()
@@ -351,16 +366,21 @@ impl Remote {
 
 fn choose(from: &Listing, to: &Listing, all: bool) -> IdSet {
     let there = to.ids();
-    let shared = from.snapshots.iter().filter(|(id, _)| there.contains(id));
-    let newest = shared.map(|(_, time)| *time).max();
+    let (shared, mut missing): (Vec<_>, Vec<_>) = from
+        .snapshots
+        .iter()
+        .partition(|snapshot| there.contains(&snapshot.id));
+    let mut newest = HashMap::new();
+    for Listed { time, shard, .. } in shared {
+        let newest = newest.entry(shard).or_insert(*time);
+        *newest = (*newest).max(*time);
+    }
     let tagged: IdSet = from.tags.iter().map(|(_, id)| *id).collect();
-    let missing = from.snapshots.iter().filter(|(id, _)| !there.contains(id));
-    missing
-        .filter(|(id, time)| {
-            all || tagged.contains(id) || newest.is_none_or(|newest| *time > newest)
-        })
-        .map(|(id, _)| *id)
-        .collect()
+    missing.retain(|Listed { id, time, shard }| {
+        let newer = newest.get(shard).is_none_or(|newest| time > newest);
+        all || newer || tagged.contains(id)
+    });
+    missing.into_iter().map(|snapshot| snapshot.id).collect()
 }
 
 #[cfg(test)]
@@ -402,21 +422,32 @@ mod tests {
 
     #[test]
     fn only_newer_and_tagged_snapshots_travel() {
-        let snapshot = |number: i64| {
-            let time = jiff::Timestamp::from_second(number).unwrap();
-            (Id::of(&number.to_be_bytes()), time)
+        let snapshot = |number: i64| Listed {
+            id: Id::of(&number.to_be_bytes()),
+            time: jiff::Timestamp::from_second(number).unwrap(),
+            shard: (number > 100).then(|| "north".to_owned()),
         };
         let from = Listing {
             snapshots: (1..=6).map(snapshot).collect(),
-            tags: vec![("event".into(), snapshot(2).0)],
+            tags: vec![("event".into(), snapshot(2).id)],
         };
         let to = Listing {
             snapshots: vec![snapshot(4)],
             tags: Vec::new(),
         };
-        let ids = |numbers: &[i64]| numbers.iter().map(|n| snapshot(*n).0).collect::<IdSet>();
+        let ids = |numbers: &[i64]| numbers.iter().map(|n| snapshot(*n).id).collect::<IdSet>();
         assert!(choose(&from, &to, false) == ids(&[2, 5, 6]));
         assert!(choose(&from, &to, true) == ids(&[1, 2, 3, 5, 6]));
         assert!(choose(&from, &Listing::default(), false).len() == 6);
+
+        let from = Listing {
+            snapshots: [1, 2, 101, 102].map(snapshot).to_vec(),
+            tags: Vec::new(),
+        };
+        let to = Listing {
+            snapshots: vec![snapshot(101)],
+            tags: Vec::new(),
+        };
+        assert!(choose(&from, &to, false) == ids(&[1, 2, 102]));
     }
 }

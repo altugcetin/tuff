@@ -1,6 +1,7 @@
 mod clean;
 mod remote;
 mod restore;
+mod shard;
 mod show;
 
 use std::io::{self, BufWriter, ErrorKind, IsTerminal, Stdout, Write, stderr, stdout};
@@ -50,8 +51,10 @@ enum Command {
             long
         )]
         repo: Option<PathBuf>,
+        #[command(flatten)]
+        shard: shard::ShardArgs,
     },
-    #[command(about = "Save a snapshot")]
+    #[command(about = "Save a snapshot, in a shared repository one of every shard")]
     Commit {
         #[arg(short, long, default_value = "")]
         message: String,
@@ -93,6 +96,8 @@ enum Command {
     Cat { revision: String, path: PathBuf },
     #[command(about = "Bring files, folders or single chunks back")]
     Restore(restore::RestoreArgs),
+    #[command(about = "Put the shards of a split world back together")]
+    Join(shard::JoinArgs),
     #[command(about = "List, add or delete tags")]
     Tag {
         name: Option<String>,
@@ -161,6 +166,12 @@ enum Command {
         to: PathBuf,
         #[arg(help = "Keep the repository in another folder", long)]
         repo: Option<PathBuf>,
+        #[arg(
+            help = "Which shard, when there are several",
+            long,
+            value_name = "NAME"
+        )]
+        shard: Option<String>,
     },
     #[command(about = "Answer a push or pull on standard input and output")]
     Serve { path: PathBuf },
@@ -172,7 +183,7 @@ pub fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let dir = cli.dir.as_path();
     match cli.command {
-        Command::Init { repo } => init(dir, repo.as_deref())?,
+        Command::Init { repo, shard } => init(dir, repo.as_deref(), &shard)?,
         Command::Commit {
             message,
             tag,
@@ -184,6 +195,7 @@ pub fn run() -> Result<ExitCode> {
         Command::Ls { revision, path } => show::list(dir, &revision, path)?,
         Command::Cat { revision, path } => show::cat(dir, &revision, &path)?,
         Command::Restore(args) => restore::restore(dir, args)?,
+        Command::Join(args) => shard::join(dir, args)?,
         Command::Tag {
             name,
             revision,
@@ -200,7 +212,12 @@ pub fn run() -> Result<ExitCode> {
         },
         Command::Push { remote, all } => remote::push(dir, remote, all)?,
         Command::Pull { remote, all } => remote::pull(dir, remote, all)?,
-        Command::Clone { url, to, repo } => remote::clone(&dir.join(to), &url, repo)?,
+        Command::Clone {
+            url,
+            to,
+            repo,
+            shard,
+        } => remote::clone(&dir.join(to), &url, repo, shard)?,
         Command::Serve { path } => remote::serve(&dir.join(path))?,
         Command::Daemon => daemon::run(&Place::find(dir)?, watch_signals()?)?,
     }
@@ -209,12 +226,12 @@ pub fn run() -> Result<ExitCode> {
 
 fn open(dir: &Path, access: Access) -> Result<(Place, Repo)> {
     let place = Place::find(dir)?;
-    let repo = Repo::open(&place.repo, access)?;
+    let repo = place.open(access)?;
     Ok((place, repo))
 }
 
-fn init(dir: &Path, repo: Option<&Path>) -> Result<()> {
-    let place = Place::create(dir, repo)?;
+fn init(dir: &Path, repo: Option<&Path>, shard: &shard::ShardArgs) -> Result<()> {
+    let place = Place::create(dir, repo, shard.share())?;
     println!("tracking {}", place.root.display());
     println!(
         "settings are in {}",
@@ -228,27 +245,59 @@ fn commit(dir: &Path, message: String, tag: Option<String>, rescan: bool) -> Res
         check_tag(tag)?;
     }
     let (place, repo) = open(dir, Access::Write)?;
+    let sources = place.sources(&repo.config)?;
     let progress = watched_progress()?;
-    let options = backup::Options { message, rescan };
-    let (outcome, notes) = with_meter(
-        || scanned(&progress),
-        || job::commit(&repo, place.world()?, options, &progress),
-    )?;
-    for note in &notes {
-        eprintln!("warning: {note}");
-    }
-    let (id, unread) = match &outcome {
-        Outcome::Saved(id, snapshot) => {
-            println!("{} {}", id.short(), snapshot);
-            (id, snapshot.unread.len())
-        }
-        Outcome::Unchanged(id) => {
-            println!("nothing changed since {}", id.short());
-            (id, 0)
-        }
+    let options = backup::Options {
+        message,
+        rescan,
+        time: None,
     };
-    if let Some(tag) = tag {
-        repo.tag(&tag, id)?;
+    let results = with_meter(
+        || scanned(&progress),
+        || Ok(job::commit(&repo, &sources, options, &progress)),
+    )?;
+    let mut unread = 0;
+    let mut failed = Vec::new();
+    for (source, result) in sources.iter().zip(results) {
+        let name = if sources.len() > 1 {
+            source.label()
+        } else {
+            String::new()
+        };
+        let (outcome, notes) = match result {
+            Ok(saved) => saved,
+            Err(error) => {
+                failed.push(error.context(source.root.display().to_string()));
+                continue;
+            }
+        };
+        for note in &notes {
+            eprintln!("warning: {name}{note}");
+        }
+        let id = match &outcome {
+            Outcome::Saved(id, snapshot) => {
+                println!("{name}{} {}", id.short(), snapshot);
+                unread += snapshot.unread.len();
+                id
+            }
+            Outcome::Unchanged(id) => {
+                println!("{name}nothing changed since {}", id.short());
+                id
+            }
+        };
+        match (&tag, &source.shard) {
+            (Some(tag), Some(shard)) if sources.len() > 1 => {
+                repo.tag(&format!("{tag}-{shard}"), id)?;
+            }
+            (Some(tag), _) => repo.tag(tag, id)?,
+            (None, _) => {}
+        }
+    }
+    if let Some(last) = failed.pop() {
+        for error in failed {
+            eprintln!("error: {error:#}");
+        }
+        return Err(last);
     }
     if unread > 0 {
         eprintln!("{unread} files could not be read, the snapshot holds their last known version");

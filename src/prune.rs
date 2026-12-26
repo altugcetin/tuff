@@ -3,7 +3,8 @@ use jiff::tz::TimeZone;
 
 use crate::config::Keep;
 use crate::id::{Id, IdSet};
-use crate::repo::{Repo, Snapshots};
+use crate::repo::{Repo, Snapshots, shards};
+use crate::snapshot::Snapshot;
 
 pub fn run(repo: &Repo) -> Result<usize> {
     let keep = &repo.config.keep;
@@ -21,14 +22,22 @@ pub fn expired(
     zone: &TimeZone,
 ) -> Vec<Id> {
     let mut kept: IdSet = tags.iter().map(|(_, id)| *id).collect();
-    kept.extend(
-        snapshots
-            .iter()
-            .rev()
-            .take(keep.last.max(1))
-            .map(|(id, _)| *id),
-    );
+    for shard in shards(snapshots) {
+        let line = snapshots.iter().rev();
+        let line = line.filter(|(_, snapshot)| snapshot.shard.as_deref() == shard);
+        choose(line, keep, zone, &mut kept);
+    }
+    let ids = snapshots.iter().map(|(id, _)| *id);
+    ids.filter(|id| !kept.contains(id)).collect()
+}
 
+fn choose<'a>(
+    line: impl Iterator<Item = &'a (Id, Snapshot)> + Clone,
+    keep: &Keep,
+    zone: &TimeZone,
+    kept: &mut IdSet,
+) {
+    kept.extend(line.clone().take(keep.last.max(1)).map(|(id, _)| *id));
     let rules = [
         (keep.hourly, "%Y-%m-%d %H %z"),
         (keep.daily, "%Y-%m-%d"),
@@ -39,7 +48,7 @@ pub fn expired(
     for (count, format) in rules {
         let mut seen = 0;
         let mut last = String::new();
-        for (id, snapshot) in snapshots.iter().rev() {
+        for (id, snapshot) in line.clone() {
             let time = snapshot.time.to_zoned(zone.clone());
             let period = time.strftime(format).to_string();
             if period == last {
@@ -53,8 +62,6 @@ pub fn expired(
             kept.insert(*id);
         }
     }
-    let ids = snapshots.iter().map(|(id, _)| *id);
-    ids.filter(|id| !kept.contains(id)).collect()
 }
 
 #[cfg(test)]
@@ -62,7 +69,6 @@ mod tests {
     use jiff::{SignedDuration, Timestamp};
 
     use super::*;
-    use crate::snapshot::Snapshot;
 
     fn every(minutes: i64, count: i64) -> Snapshots {
         let end: Timestamp = "2026-12-26T12:30:00Z".parse().unwrap();
@@ -74,12 +80,14 @@ mod tests {
                     tree: Id::of(b""),
                     parent: None,
                     time,
+                    shard: None,
                     host: String::new(),
                     message: String::new(),
                     files: 0,
                     size: 0,
                     added: 0,
                     unread: Vec::new(),
+                    share: None,
                 };
                 (Id::of(time.to_string().as_bytes()), snapshot)
             })
@@ -135,6 +143,17 @@ mod tests {
         let snapshots = every(60, 100);
         let tags = [("event".to_owned(), snapshots[7].0)];
         assert_eq!(kept(&snapshots, &tags, &NONE).len(), 2);
+    }
+
+    #[test]
+    fn every_shard_has_its_own_history() {
+        let mut snapshots = every(60, 40);
+        for (at, (_, snapshot)) in snapshots.iter_mut().enumerate() {
+            snapshot.shard = (at < 30).then(|| "north".to_owned());
+        }
+        let keep = Keep { last: 2, ..NONE };
+        let expected = ["12-26 01:30", "12-26 02:30", "12-26 11:30", "12-26 12:30"];
+        assert_eq!(kept(&snapshots, &[], &keep), expected);
     }
 
     #[test]

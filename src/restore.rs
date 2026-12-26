@@ -90,7 +90,8 @@ impl Restore<'_> {
                     counts.size.fetch_add(target.node.size(), Ordering::Relaxed);
                     write_file(&full, |out| {
                         content::write(&self.repo.store, &target.node, out)
-                    })
+                    })?;
+                    Ok(())
                 }
             }
         };
@@ -190,20 +191,23 @@ pub fn find(repo: &Repo, tree: Id, path: &Path) -> Result<Option<Entry>> {
     Ok(Some(entry))
 }
 
-fn write_file(path: &Path, fill: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
+pub type Output = BufWriter<File>;
+
+pub fn write_file(path: &Path, fill: impl FnOnce(&mut Output) -> Result<()>) -> Result<u64> {
     let tmp = path.with_added_extension("tuff.tmp");
-    let write = || -> Result<()> {
+    let write = || -> Result<u64> {
         let mut out = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
         fill(&mut out)?;
         out.flush()?;
-        Ok(fs::rename(&tmp, path)?)
+        fs::rename(&tmp, path)?;
+        Ok(out.get_ref().metadata()?.len())
     };
     write().inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
 }
 
-fn create_dirs(root: &Path, path: &Path) -> Result<()> {
+pub fn create_dirs(root: &Path, path: &Path) -> Result<()> {
     let full = root.join(path);
     if full.is_dir() {
         return Ok(());
@@ -222,7 +226,7 @@ fn apply_owner(path: &Path, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
-fn apply_meta(path: &Path, entry: &Entry) -> Result<()> {
+pub fn apply_meta(path: &Path, entry: &Entry) -> Result<()> {
     if entry.name.is_empty() {
         return Ok(());
     }
@@ -291,7 +295,7 @@ impl Area {
     }
 }
 
-fn external(path: &Path) -> Option<(i64, i64)> {
+pub fn external(path: &Path) -> Option<(i64, i64)> {
     let name = path.file_name()?.to_str()?;
     let place = if let Some(name) = name.strip_suffix(".mcc") {
         name.strip_prefix("c.")?

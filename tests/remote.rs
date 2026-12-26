@@ -362,12 +362,12 @@ fn a_reader_cannot_write() {
         drop(input);
         child.wait_with_output().unwrap()
     };
-    let hello = b"\x00\x01\x00";
+    let hello = b"\x00\x02\x00";
     assert!(send(&[hello]).status.success());
     let tag = [&[10u8][..], &[7; 32], b"evil"].concat();
     let out = send(&[hello, &tag]);
     assert!(errors(&out).contains("not allowed"), "{}", errors(&out));
-    assert!(!send(&[b"\x00\x02\x00"]).status.success());
+    assert!(!send(&[b"\x00\x01\x00"]).status.success());
     assert!(!send(&[b"GET / HTTP/1.1"]).status.success());
     assert_eq!(server.tuff(&["tag"]), "");
 }

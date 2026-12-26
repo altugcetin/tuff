@@ -18,11 +18,12 @@ use crate::tree::{Entry, Node};
 pub fn status(dir: &Path, revision: &str, chunks: bool) -> Result<()> {
     let (place, repo) = open(dir, Access::Read)?;
     let world = place.world()?;
+    let source = repo.source(world);
     let (id, head) = repo.resolve(revision)?;
     let progress = Progress::default();
     let mut scan = with_meter(
         || scanned(&progress),
-        || backup::scan(&repo, world, Some(&head), false, true, &progress),
+        || backup::scan(&repo, &source, Some(&head), false, true, &progress),
     )?;
     for note in &scan.notes {
         eprintln!("warning: {note}");
@@ -99,7 +100,10 @@ fn print_changes(
 pub fn log(dir: &Path, max: Option<usize>) -> Result<()> {
     let (_, repo) = open(dir, Access::Read)?;
     let tags = repo.tags()?;
-    let snapshots = repo.snapshots()?;
+    let snapshots = match &repo.shard {
+        Some(shard) => repo.history(Some(shard))?,
+        None => repo.snapshots()?,
+    };
     let mut out = Screen::open();
     for (id, snapshot) in snapshots.iter().rev().take(max.unwrap_or(usize::MAX)) {
         let names: Vec<_> = tags
@@ -107,8 +111,10 @@ pub fn log(dir: &Path, max: Option<usize>) -> Result<()> {
             .filter(|(_, tagged)| tagged == id)
             .map(|(name, _)| format!(" [{name}]"))
             .collect();
+        let shard = snapshot.shard.as_ref().filter(|_| repo.shard.is_none());
+        let shard = shard.map(|name| format!(" {name}:")).unwrap_or_default();
         let mut line = format!(
-            "{}  {}  {:>7}  +{:<7}{} {}",
+            "{}  {}  {:>7}  +{:<7}{shard}{} {}",
             id.short(),
             local(snapshot.time),
             Size(snapshot.size).to_string(),

@@ -129,7 +129,7 @@ fn the_daemon_backs_up_and_stops() {
     let daemon = Running::start(&server);
     wait(&server, "first snapshot", || count(&server) == 1);
     let output = server.command(&["daemon"]).output().unwrap();
-    assert!(errors(&output).contains("running for this repository already"));
+    assert!(errors(&output).contains("running here already"));
     server.write("a", b"22");
     wait(&server, "second snapshot", || count(&server) == 2);
     let start = Instant::now();
@@ -251,6 +251,57 @@ fn rcon_pauses_saving() {
     server.write("password", b"wrong");
     let out = server.command(&["commit"]).output().unwrap();
     assert!(out.status.success() && errors(&out).contains("refused the rcon password"));
+}
+
+#[test]
+fn shards_are_paused_and_saved_together() {
+    let repo = Server::untracked();
+    let shards = ["east", "west"].map(|name| {
+        let server = Server::untracked();
+        let target = repo.path("");
+        let mut args = vec!["init", "--shard", name];
+        args.extend(["--repo", target.to_str().unwrap()]);
+        server.tuff(&args);
+        server.write("name", name);
+        server
+    });
+    let consoles = ["east", "west"].map(|name| {
+        let (address, heard) = console("secret");
+        (name, address, heard)
+    });
+    let path = repo.path("config.toml");
+    let mut text = fs::read_to_string(&path).unwrap();
+    for (name, address, _) in &consoles {
+        text += &format!(
+            "\n[shards.{name}.rcon]\naddress = \"{address}\"\npassword = \"secret\"\nwait = \"0s\"\n"
+        );
+    }
+    let hook = format!("echo $TUFF_SHARD >> {}", repo.path("hooks").display());
+    let text = text
+        .replace("every = \"1h\"", "every = \"1s\"")
+        .replace("before = []", &format!("before = [{hook:?}]"));
+    fs::write(&path, text).unwrap();
+
+    let daemon = Running::start(&repo);
+    let log = || fs::read_to_string(repo.path("logs.txt")).unwrap();
+    wait(&repo, "snapshots", || count(&repo) == 2);
+    for (at, server) in shards.iter().enumerate() {
+        server.write("name", at.to_string());
+    }
+    wait(&repo, "more snapshots", || count(&repo) >= 4);
+    daemon.stop();
+    assert!(log().contains("east: saved") && log().contains("west: saved"));
+    for (_, _, heard) in &consoles {
+        let heard = heard.lock().unwrap();
+        assert_eq!(
+            (&heard[0][..], &heard[heard.len() - 1][..]),
+            ("save-off", "save-on")
+        );
+    }
+    let mut names: Vec<_> = hooks(&repo).lines().take(2).map(str::to_owned).collect();
+    names.sort();
+    assert_eq!(names, ["east", "west"]);
+    assert_eq!(repo.tuff(&["cat", "west:HEAD", "name"]), "1");
 }
 
 #[test]

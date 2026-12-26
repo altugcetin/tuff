@@ -168,6 +168,57 @@ everywhere and one with a slash starts at the server folder.
 `tuff prune` applies the keep rules by hand and `--dry-run` shows what would go. `tuff forget`
 deletes single snapshots, `tuff gc` frees their space.
 
+## Split worlds
+
+Some setups run one world on several servers, each with its own part of the map. Every server has a
+full world folder, and what lies beyond its border is only a copy. Tell tuff who owns what:
+
+```
+cd /srv/west
+tuff init --shard west --x ..-1 --repo /mnt/backup/smp
+cd /srv/east
+tuff init --shard east --x 0.. --repo /mnt/backup/smp
+cd /srv/nether
+tuff init --shard nether --world the_nether --repo /mnt/backup/smp
+```
+
+`--x` and `--z` are ranges of blocks, both ends belong to the shard. `--world` is the folder of a
+world and can be given more than once. A shard that names a world wins over one that names none.
+
+Every shard has its own history in the same repository. In the folder of a server `HEAD` is the
+last snapshot of that server, `east:HEAD~2` is one of another. The keep rules count for each shard.
+
+```
+tuff -C /mnt/backup/smp commit           one snapshot of every shard, all paused at once
+tuff -C /mnt/backup/smp daemon           the same on a schedule
+tuff -C /mnt/backup/smp join @1d --to /tmp/whole
+```
+
+`join` builds the whole world again. It takes every chunk from the shard that owns it and every
+other file from the shard that wrote it last, and says so when it had to guess. The result is an
+ordinary world for a single server.
+
+When the servers are on different machines, leave out `--repo` and let all of them push to the same
+remote. Their daemons take the snapshots at the same moment, on the full hour with `every = "1h"`,
+so the clocks should agree. `join` works in the remote repository, and `tuff clone ... --shard west`
+brings back a single server.
+
+Each shard has a table in `config.toml`, where the area can be changed later:
+
+```toml
+[shards.west]
+folder = "/srv/west"
+x = "..-1"
+trim = true
+
+[shards.west.rcon]
+address = "127.0.0.1:25575"
+password-file = "/srv/west/rcon-password"
+```
+
+With `trim` the chunks outside of the area are not saved at all. That saves space, but the server
+has to generate them again after a restore. Hooks find the name of the shard in `TUFF_SHARD`.
+
 ## Another machine
 
 ```

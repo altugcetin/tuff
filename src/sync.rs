@@ -16,7 +16,7 @@ use crate::wire::{Put, Reader};
 
 pub const IDS: usize = 1 << 16;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const BATCH: usize = 128 << 20;
 const MAX_FRAME: usize = MAX_OBJECT + (1 << 20);
 
@@ -33,9 +33,16 @@ pub struct Object {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone)]
+pub struct Listed {
+    pub id: Id,
+    pub time: Timestamp,
+    pub shard: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Listing {
-    pub snapshots: Vec<(Id, Timestamp)>,
+    pub snapshots: Vec<Listed>,
     pub tags: Vec<(String, Id)>,
 }
 
@@ -60,15 +67,19 @@ impl Listing {
         let snapshots = repo.snapshots()?;
         Ok(Self {
             snapshots: snapshots
-                .iter()
-                .map(|(id, snapshot)| (*id, snapshot.time))
+                .into_iter()
+                .map(|(id, snapshot)| Listed {
+                    id,
+                    time: snapshot.time,
+                    shard: snapshot.shard,
+                })
                 .collect(),
             tags: repo.tags()?,
         })
     }
 
     pub fn ids(&self) -> IdSet {
-        self.snapshots.iter().map(|(id, _)| *id).collect()
+        self.snapshots.iter().map(|snapshot| snapshot.id).collect()
     }
 }
 
@@ -80,9 +91,10 @@ impl Message {
             Self::Listing(listing) => {
                 out.put_u8(1);
                 out.put_varint(listing.snapshots.len() as u64);
-                for (id, time) in &listing.snapshots {
+                for Listed { id, time, shard } in &listing.snapshots {
                     out.put_id(id);
                     out.put_signed(time.as_nanosecond().try_into()?);
+                    out.put_bytes(shard.as_deref().unwrap_or_default().as_bytes());
                 }
                 for (name, id) in &listing.tags {
                     out.put_id(id);
@@ -145,7 +157,9 @@ impl Message {
                 for _ in 0..reader.varint()? {
                     let id = reader.id()?;
                     let time = Timestamp::from_nanosecond(reader.signed()?.into())?;
-                    listing.snapshots.push((id, time));
+                    let shard = String::from_utf8(reader.bytes()?.to_vec())?;
+                    let shard = Some(shard).filter(|name| !name.is_empty());
+                    listing.snapshots.push(Listed { id, time, shard });
                 }
                 while !reader.is_empty() {
                     let id = reader.id()?;

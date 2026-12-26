@@ -19,8 +19,9 @@ use crate::config::Ignore;
 use crate::gzip;
 use crate::id::{Id, IdMap};
 use crate::region::group::{self, SLOTS};
-use crate::region::{Container, Format, Region};
-use crate::repo::{DIR, Repo};
+use crate::region::{Container, Format, Position, Region};
+use crate::repo::{DIR, Repo, Source};
+use crate::shard::Claim;
 use crate::snapshot::Snapshot;
 use crate::store::Base;
 use crate::tree::{Entry, Meta, Node, Packing, Piece, Tree};
@@ -36,10 +37,11 @@ const READ_AHEAD: usize = 4 * cdc::MAX;
 pub struct Options {
     pub message: String,
     pub rescan: bool,
+    pub time: Option<Timestamp>,
 }
 
 pub enum Outcome {
-    Saved(Id, Snapshot),
+    Saved(Id, Box<Snapshot>),
     Unchanged(Id),
 }
 
@@ -74,21 +76,24 @@ pub struct Scan {
 
 pub fn commit(
     repo: &Repo,
-    root: &Path,
-    options: Options,
+    source: &Source,
+    options: &Options,
     progress: &Progress,
 ) -> Result<(Outcome, Vec<String>)> {
-    let head = repo.snapshots()?.pop();
-    let mut time = Timestamp::now();
+    let head = repo.history(source.shard.as_deref())?.pop();
+    let added = repo.store.added();
+    let mut time = options.time.unwrap_or_else(Timestamp::now);
     if let Some((_, head)) = &head {
         time = time.max(head.time + Duration::from_millis(1));
     }
     let before = head.as_ref().map(|(_, snapshot)| snapshot);
-    let scan = scan(repo, root, before, options.rescan, false, progress)?;
+    let scan = scan(repo, source, before, options.rescan, false, progress)?;
     repo.store.flush()?;
 
+    let share = repo.config.share(source.shard.as_deref());
     if let Some((id, head)) = &head
         && head.tree == scan.root
+        && head.share == share
         && head.unread == scan.unread
     {
         return Ok((Outcome::Unchanged(*id), scan.notes));
@@ -97,20 +102,22 @@ pub fn commit(
         tree: scan.root,
         parent: head.map(|(id, _)| id),
         time,
+        shard: source.shard.clone(),
         host: hostname(),
-        message: options.message,
+        message: options.message.clone(),
         files: scan.files,
         size: scan.size,
-        added: repo.store.added(),
+        added: repo.store.added() - added,
         unread: scan.unread,
+        share,
     };
     let id = repo.save(&snapshot)?;
-    Ok((Outcome::Saved(id, snapshot), scan.notes))
+    Ok((Outcome::Saved(id, Box::new(snapshot)), scan.notes))
 }
 
 pub fn scan(
     repo: &Repo,
-    root: &Path,
+    source: &Source,
     before: Option<&Snapshot>,
     rescan: bool,
     dry: bool,
@@ -120,9 +127,17 @@ pub fn scan(
         let start = i64::try_from(snapshot.time.as_nanosecond()).unwrap_or(i64::MIN);
         start.saturating_sub(SETTLE)
     });
+    let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
+    let (files, size) = (load(&progress.files), load(&progress.size));
+    let shard = source.shard.as_ref();
+    let shard = shard.and_then(|name| repo.config.shards.get(name));
+    let trim = shard.filter(|shard| shard.trim);
+    let root = source.root.as_path();
     let scanner = Scanner {
         repo,
         root,
+        trim: trim.map(|shard| shard.share().claim()).transpose()?,
+        trimmed: AtomicU64::new(0),
         own: repo.dir.canonicalize()?,
         ignore: Ignore::new(&repo.config.exclude)?,
         settled: if rescan { i64::MIN } else { settled },
@@ -143,13 +158,18 @@ pub fn scan(
         list.sort();
         list
     };
+    let trimmed = load(&scanner.trimmed);
+    let mut notes = sorted(scanner.notes);
+    if trimmed > 0 {
+        notes.push(format!("{trimmed} chunks outside of the shard left out"));
+    }
     Ok(Scan {
         root,
         trees: scanner.trees.into_inner().unwrap(),
-        files: progress.files.load(Ordering::Relaxed),
-        size: progress.size.load(Ordering::Relaxed),
+        files: load(&progress.files) - files,
+        size: load(&progress.size) - size,
         unread: sorted(scanner.unread),
-        notes: sorted(scanner.notes),
+        notes,
     })
 }
 
@@ -158,6 +178,8 @@ type Seeds = HashMap<(PathBuf, OsString), Arc<OnceLock<Base>>>;
 struct Scanner<'a> {
     repo: &'a Repo,
     root: &'a Path,
+    trim: Option<Claim>,
+    trimmed: AtomicU64,
     own: PathBuf,
     ignore: Ignore,
     settled: i64,
@@ -303,7 +325,7 @@ impl Scanner<'_> {
         old: Option<&Tree>,
     ) -> Result<(Meta, Node)> {
         let (stat, decoded) = read_region(path, format)?;
-        let (container, region) = match decoded {
+        let (container, mut region) = match decoded {
             Ok(decoded) => decoded,
             Err(reason) => {
                 let short = path.strip_prefix(self.root)?.display();
@@ -312,6 +334,7 @@ impl Scanner<'_> {
                 return self.file(path, name, before, old);
             }
         };
+        self.trim(path, name, &mut region)?;
         let relative = before.or_else(|| {
             let mut others = Format::EXTENSIONS.iter();
             others.find_map(|other| old?.find(Path::new(name).with_extension(other).as_os_str()))
@@ -333,6 +356,24 @@ impl Scanner<'_> {
             groups,
         };
         Ok((meta(&stat), node))
+    }
+
+    fn trim(&self, path: &Path, name: &OsStr, region: &mut Region) -> Result<()> {
+        if let Some(claim) = &self.trim
+            && let Some(position) = Position::of(name)
+            && claim.rank(path.strip_prefix(self.root)?).is_some()
+        {
+            let chunks = region.chunks().map(|(index, _)| index);
+            let outside: Vec<_> = chunks
+                .filter(|&index| !claim.touches(position.chunk(index)))
+                .collect();
+            for &index in &outside {
+                region.remove(index);
+            }
+            let count = outside.len() as u64;
+            self.trimmed.fetch_add(count, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn file(

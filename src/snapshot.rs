@@ -5,6 +5,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::id::Id;
+use crate::shard::Share;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -12,6 +13,8 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<Id>,
     pub time: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<String>,
     pub host: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
@@ -20,6 +23,8 @@ pub struct Snapshot {
     pub added: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<Share>,
 }
 
 impl Snapshot {
@@ -80,12 +85,18 @@ mod tests {
             tree: Id::of(b"tree"),
             parent: Some(Id::of(b"parent")),
             time: Timestamp::now(),
+            shard: Some("north".into()),
             host: "smp-1".into(),
             message: "say \"hi\"\nand more".into(),
             files: 3,
             size: 1 << 40,
             added: 9,
             unread: vec!["world/a".into()],
+            share: Some(Share {
+                x: "0..".parse().unwrap(),
+                worlds: vec!["world".into()],
+                ..Share::default()
+            }),
         };
         let text = snapshot.encode().unwrap();
         assert_eq!(Snapshot::decode(&text).unwrap(), snapshot);
