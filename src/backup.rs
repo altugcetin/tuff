@@ -410,7 +410,7 @@ impl Scanner<'_> {
         let id = Id::of(&raw);
         let seed = cell.get_or_init(|| {
             self.relative(&extension, old)
-                .unwrap_or_else(|| Base::fresh(id, raw.clone()))
+                .unwrap_or_else(|| Base::new(id, Arc::new(raw.clone()), raw.len()))
         });
         let base = (seed.id != id).then_some(seed);
         self.repo.store.put(&raw, Shape::Bytes, base)?;

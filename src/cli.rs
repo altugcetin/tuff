@@ -16,11 +16,14 @@ use crate::backup::{self, Options, Outcome, Progress};
 use crate::config::Ignore;
 use crate::content;
 use crate::diff::{self, Change, Trees};
+use crate::gc;
+use crate::prune;
 use crate::region::Format;
 use crate::repo::{Access, Place, Repo};
 use crate::restore::{self, Area, Restore};
 use crate::snapshot::{Size, Snapshot};
 use crate::tree::{Entry, Node};
+use crate::verify;
 
 const INCOMPLETE: u8 = 3;
 
@@ -99,6 +102,32 @@ enum Command {
         #[arg(short, long, requires = "name")]
         delete: bool,
     },
+    #[command(about = "Delete snapshots by name")]
+    Forget {
+        #[arg(required = true)]
+        revisions: Vec<String>,
+    },
+    #[command(about = "Delete snapshots the keep rules no longer need and free their space")]
+    Prune {
+        #[arg(help = "Only show what would be deleted", short = 'n', long)]
+        dry_run: bool,
+    },
+    #[command(about = "Free the space of deleted snapshots")]
+    Gc {
+        #[arg(help = "Rewrite every pack that holds any waste", long)]
+        full: bool,
+        #[arg(help = "Compress everything again, 19 is slow and small", long, value_parser = clap::value_parser!(i32).range(1..=22))]
+        level: Option<i32>,
+    },
+    #[command(about = "Look for damage in the repository")]
+    Verify {
+        #[arg(help = "Unpack and check every object too", long)]
+        data: bool,
+        #[arg(help = "Set damaged files aside and save what is left", long)]
+        repair: bool,
+    },
+    #[command(about = "Show how much space the snapshots take")]
+    Stats,
 }
 
 #[derive(Args)]
@@ -166,6 +195,14 @@ pub fn run() -> Result<ExitCode> {
             revision,
             delete,
         } => tag(&dir, name, &revision, delete)?,
+        Command::Forget { revisions } => forget(&dir, &revisions)?,
+        Command::Prune { dry_run } => prune(&dir, dry_run)?,
+        Command::Gc { full, level } => {
+            let repo = open(&dir, Access::Sweep)?.1;
+            collect(&repo, gc::Options { full, level })?;
+        }
+        Command::Verify { data, repair } => return verify(&dir, data, repair),
+        Command::Stats => stats(&dir)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -518,6 +555,125 @@ fn report(counts: &restore::Counts) {
         "restored {written} files, {}, removed {removed}",
         Size(load(&counts.size))
     );
+}
+
+fn forget(dir: &Path, revisions: &[String]) -> Result<()> {
+    let (_, repo) = open(dir, Access::Sweep)?;
+    let found = revisions
+        .iter()
+        .map(|revision| Ok(repo.resolve(revision)?.0))
+        .collect::<Result<Vec<_>>>()?;
+    for id in &found {
+        for (name, _) in repo.tags()?.iter().filter(|(_, tagged)| tagged == id) {
+            repo.untag(name)?;
+        }
+        repo.forget(id)?;
+        println!("deleted {}", id.short());
+    }
+    Ok(())
+}
+
+fn prune(dir: &Path, dry_run: bool) -> Result<()> {
+    let access = if dry_run { Access::Read } else { Access::Sweep };
+    let (_, repo) = open(dir, access)?;
+    let snapshots = repo.snapshots()?;
+    let expired = prune::expired(
+        &snapshots,
+        &repo.tags()?,
+        &repo.config.keep,
+        &TimeZone::system(),
+    );
+    for (id, snapshot) in snapshots.iter().filter(|(id, _)| expired.contains(id)) {
+        println!(
+            "{}  {}  {}",
+            id.short(),
+            local(snapshot.time),
+            snapshot.message
+        );
+    }
+    let left = snapshots.len() - expired.len();
+    if dry_run {
+        println!("would delete {} snapshots and keep {left}", expired.len());
+        return Ok(());
+    }
+    for id in &expired {
+        repo.forget(id)?;
+    }
+    println!("deleted {} snapshots, {left} left", expired.len());
+    collect(&repo, gc::Options::default())
+}
+
+fn collect(repo: &Repo, options: gc::Options) -> Result<()> {
+    let report = gc::collect(repo, options)?;
+    if report.rewritten == 0 {
+        println!(
+            "nothing to clean, the repository takes {}",
+            Size(report.after)
+        );
+        return Ok(());
+    }
+    println!(
+        "rewrote {} packs, dropped {} objects, {} -> {}",
+        report.rewritten,
+        report.dropped,
+        Size(report.before),
+        Size(report.after)
+    );
+    Ok(())
+}
+
+fn verify(dir: &Path, data: bool, repair: bool) -> Result<ExitCode> {
+    let place = Place::find(dir)?;
+    let report = verify::run(&place.repo, data, repair)?;
+    for problem in &report.problems {
+        println!("{problem}");
+    }
+    println!(
+        "checked {} packs, {} objects, {} snapshots, {} problems",
+        report.packs,
+        report.objects,
+        report.snapshots,
+        report.problems.len()
+    );
+    if report.repaired {
+        println!(
+            "damaged files are in {}",
+            place.repo.join("damaged").display()
+        );
+        println!("run `tuff commit --rescan` to store what the server still has");
+    }
+    if !report.incomplete.is_empty() {
+        let ids: Vec<_> = report.incomplete.iter().map(|id| id.short()).collect();
+        println!(
+            "if they stay incomplete, drop them with `tuff forget {}`",
+            ids.join(" ")
+        );
+    }
+    Ok(match report.problems.len() {
+        0 => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    })
+}
+
+fn stats(dir: &Path) -> Result<()> {
+    let (_, repo) = open(dir, Access::Read)?;
+    let snapshots = repo.snapshots()?;
+    let total = snapshots.iter().map(|(_, snapshot)| snapshot.size).sum();
+    let packs = repo.store.packs();
+    let stored = packs.iter().map(|pack| pack.size).sum();
+    println!("snapshots   {}", snapshots.len());
+    if let (Some((_, first)), Some((_, last))) = (snapshots.first(), snapshots.last()) {
+        println!("oldest      {}", local(first.time));
+        println!("newest      {}, {}", local(last.time), Size(last.size));
+    }
+    println!("full copies {}", Size(total));
+    println!(
+        "repository  {} in {} packs, {} objects",
+        Size(stored),
+        packs.len(),
+        repo.store.len()
+    );
+    Ok(())
 }
 
 fn inside(place: &Place, dir: &Path, path: &Path) -> Result<PathBuf> {

@@ -1,0 +1,65 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, ensure};
+
+use crate::id::{Id, IdSet};
+use crate::repo::Repo;
+use crate::tree::{Entry, Node};
+
+#[derive(Default)]
+pub struct Marks {
+    pub trees: IdSet,
+    pub objects: IdSet,
+    pub lost: IdSet,
+    pub missing: Vec<(PathBuf, Id)>,
+}
+
+impl Marks {
+    pub fn all(repo: &Repo) -> Result<Self> {
+        let mut marks = Self::default();
+        for (_, snapshot) in repo.snapshots()? {
+            marks.add(repo, snapshot.tree, Path::new(""));
+        }
+        let lost = marks.missing.len();
+        ensure!(
+            lost == 0,
+            "{lost} objects are missing or damaged, run `tuff verify --repair`"
+        );
+        Ok(marks)
+    }
+
+    pub fn add(&mut self, repo: &Repo, tree: Id, path: &Path) {
+        if !self.trees.insert(tree) {
+            return;
+        }
+        let before = self.missing.len();
+        match repo.tree(&tree) {
+            Ok(tree) => self.entries(repo, &tree.entries, path),
+            Err(_) => self.missing.push((path.to_owned(), tree)),
+        }
+        if self.missing.len() > before {
+            self.trees.remove(&tree);
+        }
+    }
+
+    fn entries(&mut self, repo: &Repo, entries: &[Entry], path: &Path) {
+        for entry in entries {
+            if let Node::Dir(id) = entry.node {
+                self.add(repo, id, &path.join(&entry.name));
+                continue;
+            }
+            for id in entry.node.objects() {
+                if self.lost.contains(&id) || !repo.store.contains(&id) {
+                    self.missing.push((path.join(&entry.name), id));
+                } else {
+                    self.objects.insert(id);
+                }
+            }
+        }
+    }
+
+    pub fn into_set(mut self) -> IdSet {
+        self.objects.extend(self.trees);
+        self.objects
+    }
+}

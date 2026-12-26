@@ -1,6 +1,7 @@
 mod cache;
 mod pack;
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use self::cache::Cache;
 use self::pack::PackWriter;
 pub use self::pack::{Entry, Pack};
 use crate::codec::{self, MAX_OBJECT, Packed, Shape};
+use crate::fsutil::{remove_if_exists, sync_dir};
 use crate::id::{Id, IdMap, IdSet};
 
 pub const MAX_DEPTH: usize = 32;
@@ -40,12 +42,18 @@ pub struct PackInfo {
     pub id: Id,
     pub path: PathBuf,
     pub size: u64,
+    pub overhead: u64,
     sequence: u64,
 }
 
 impl Index {
     fn add(&mut self, pack: Pack) {
         let number = self.packs.len() as u32;
+        let stored: u64 = pack
+            .entries
+            .iter()
+            .map(|(_, entry)| u64::from(entry.len))
+            .sum();
         for (id, entry) in pack.entries {
             let location = Location {
                 pack: number,
@@ -57,8 +65,33 @@ impl Index {
             id: pack.id,
             path: pack.path,
             size: pack.size,
+            overhead: pack.size - stored,
             sequence: pack.sequence,
         });
+    }
+
+    fn drop_orphans(&mut self) {
+        let mut rooted: IdMap<bool> = IdMap::default();
+        let mut path = Vec::new();
+        for id in self.objects.keys() {
+            let mut at = Some(*id);
+            let whole = loop {
+                let Some(id) = at else { break true };
+                if let Some(&known) = rooted.get(&id) {
+                    break known;
+                }
+                let Some(location) = self.objects.get(&id) else {
+                    break false;
+                };
+                rooted.insert(id, false);
+                path.push(id);
+                at = location.entry.base;
+            };
+            for id in path.drain(..) {
+                rooted.insert(id, whole);
+            }
+        }
+        self.objects.retain(|id, _| rooted[id]);
     }
 }
 
@@ -76,12 +109,8 @@ pub struct Base {
 }
 
 impl Base {
-    pub fn fresh(id: Id, raw: Vec<u8>) -> Self {
-        Self {
-            id,
-            stored: raw.len(),
-            raw: Arc::new(raw),
-        }
+    pub fn new(id: Id, raw: Arc<Vec<u8>>, stored: usize) -> Self {
+        Self { id, raw, stored }
     }
 }
 
@@ -142,6 +171,7 @@ impl Store {
     fn with_packs(dir: &Path, level: i32, packs: Vec<Pack>) -> Self {
         let mut index = Index::default();
         packs.into_iter().for_each(|pack| index.add(pack));
+        index.drop_orphans();
         Self {
             packs: dir.join("packs"),
             tmp: dir.join("tmp"),
@@ -264,21 +294,23 @@ impl Store {
 
     pub fn base(&self, id: &Id) -> Result<Option<Base>> {
         let chain = self.chain(id);
-        let Some((root, entry)) = chain.last() else {
+        let Some((root, _)) = chain.last() else {
             return Ok(None);
         };
         let id = if chain.len() > MAX_DEPTH { root } else { id };
-        Ok(Some(Base {
-            id: *id,
-            raw: self.load(id)?,
-            stored: entry.len as usize,
-        }))
+        self.exact_base(id).map(Some)
+    }
+
+    pub fn exact_base(&self, id: &Id) -> Result<Base> {
+        let chain = self.chain(id);
+        let (_, root) = chain.last().with_context(|| format!("{id} is missing"))?;
+        Ok(Base::new(*id, self.load(id)?, root.len as usize))
     }
 
     pub fn put(&self, raw: &[u8], shape: Shape, base: Option<&Base>) -> Result<Id> {
         let id = Id::of(raw);
         if self.claim(id) {
-            let (base, packed) = self.encode(raw, shape, base)?;
+            let (base, packed) = Self::encode(raw, shape, base, self.level)?;
             self.append(id, base, raw.len(), &packed)?;
         }
         Ok(id)
@@ -286,13 +318,17 @@ impl Store {
 
     pub fn put_packed(&self, id: Id, entry: &Entry, data: Vec<u8>) -> Result<()> {
         if self.claim(id) {
-            let packed = Packed {
-                encoding: entry.encoding,
-                data,
-            };
-            self.append(id, entry.base, entry.raw as usize, &packed)?;
+            self.replace(id, entry, data)?;
         }
         Ok(())
+    }
+
+    pub fn replace(&self, id: Id, entry: &Entry, data: Vec<u8>) -> Result<()> {
+        let packed = Packed {
+            encoding: entry.encoding,
+            data,
+        };
+        self.append(id, entry.base, entry.raw as usize, &packed)
     }
 
     fn claim(&self, id: Id) -> bool {
@@ -301,21 +337,21 @@ impl Store {
     }
 
     pub fn encode(
-        &self,
         raw: &[u8],
         shape: Shape,
         base: Option<&Base>,
+        level: i32,
     ) -> Result<(Option<Id>, Packed)> {
         ensure!(raw.len() <= MAX_OBJECT, "object of {} bytes", raw.len());
         let Some(base) = base else {
-            return Ok((None, codec::pack(raw, shape, self.level)?));
+            return Ok((None, codec::pack(raw, shape, level)?));
         };
-        let delta = codec::pack_against(raw, &base.raw, shape, self.level)?;
+        let delta = codec::pack_against(raw, &base.raw, shape, level)?;
         let expected = base.stored * raw.len() / base.raw.len().max(1);
         if raw.len() > SMALL && delta.data.len() <= expected / 2 {
             return Ok((Some(base.id), delta));
         }
-        let full = codec::pack(raw, shape, self.level)?;
+        let full = codec::pack(raw, shape, level)?;
         if delta.data.len() + size_of::<Id>() < full.data.len() {
             Ok((Some(base.id), delta))
         } else {
@@ -355,6 +391,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn drop_packs(&self, victims: &HashSet<u32>) -> Result<()> {
+        let mut index = self.index.write().unwrap();
+        for &victim in victims {
+            remove_if_exists(&index.packs[victim as usize].path)?;
+        }
+        index.objects.retain(|_, at| !victims.contains(&at.pack));
+        index.drop_orphans();
+        for &victim in victims {
+            let pack = &mut index.packs[victim as usize];
+            (pack.size, pack.overhead) = (0, 0);
+        }
+        sync_dir(&self.packs)
+    }
+
     fn next_sequence(&self) -> u64 {
         let index = self.index.read().unwrap();
         let newest = index.packs.iter().map(|pack| pack.sequence).max();
@@ -365,6 +415,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::Encoding;
     use crate::region::group::{self, chunk_index};
     use crate::region::testing::{nbt, noise, sample};
 
@@ -461,6 +512,31 @@ mod tests {
             .map(|pack| pack.entries.len())
             .sum();
         assert_eq!((listed, store.len()), (60, 60));
+    }
+
+    #[test]
+    fn deltas_without_a_root_do_not_count() {
+        let (dir, store) = store();
+        let [a, b, c, d] = [b"a", b"b", b"c", b"d"].map(|raw| Id::of(raw));
+        let delta = Packed {
+            encoding: Encoding::Delta,
+            data: vec![1, 2, 3],
+        };
+        store.append(a, Some(b), 1, &delta).unwrap();
+        store.append(b, Some(a), 1, &delta).unwrap();
+        store.append(c, Some(Id::of(b"gone")), 1, &delta).unwrap();
+        store.append(d, Some(c), 1, &delta).unwrap();
+        let kept = store.put(b"kept", Shape::Bytes, None).unwrap();
+        store.flush().unwrap();
+
+        let store = Store::open(dir.path(), 3).unwrap();
+        assert_eq!(store.len(), 1);
+        assert!(store.contains(&kept));
+        store.put(b"a", Shape::Bytes, None).unwrap();
+        store.flush().unwrap();
+        let store = Store::open(dir.path(), 3).unwrap();
+        assert_eq!(*store.load(&a).unwrap(), b"a");
+        assert!(store.contains(&b) && !store.contains(&d));
     }
 
     #[test]

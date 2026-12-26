@@ -14,8 +14,9 @@ pub struct Server {
 
 pub fn output(command: &mut Command) -> String {
     let output = command.output().unwrap();
-    assert!(output.status.success(), "{}", errors(&output));
-    String::from_utf8(output.stdout).unwrap()
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(output.status.success(), "{text}{}", errors(&output));
+    text
 }
 
 pub fn errors(output: &Output) -> String {
