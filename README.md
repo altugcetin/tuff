@@ -243,10 +243,41 @@ command="tuff serve /backup/smp",restrict ssh-ed25519 AAAA...
 The other side has its own keep rules and cleans up by itself, for example with a daily
 `tuff -C /backup/smp prune`.
 
+### S3
+
+```
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+tuff remote offsite s3://my-bucket/smp --endpoint https://s3.example.com --region eu --auto --prune
+tuff push
+```
+
+A bucket works like any other remote, for Amazon and for everything that speaks the same protocol,
+like MinIO, R2 or B2. Leave out `--endpoint` for Amazon. Nothing has to be installed on the other
+side, and several shards can push into the same bucket at once.
+
+The keys come from the environment or from `~/.aws/credentials`, where `--profile` picks a section.
+They are never written to `config.toml`. The systemd unit reads them from `/etc/tuff/smp.env`.
+
+As nobody cleans up in a bucket, `--prune` lets the daemon do it once a day, and
+`tuff prune offsite` does it by hand. The keep rules are the ones of the repository unless the
+remote has its own:
+
+```toml
+[remotes.offsite.keep]
+last = 24
+daily = 30
+monthly = 24
+```
+
+Space is freed a day after the snapshots are gone, so a push from another server that is still
+running never loses anything. A key that can write to the bucket can also ruin it, so turn on
+versioning there if a stolen server worries you.
+
 When the server is gone:
 
 ```
 tuff clone backup@box:/backup/smp /srv/smp
+tuff clone s3://my-bucket/smp /srv/smp --endpoint https://s3.example.com --region eu
 ```
 
 ## When something breaks

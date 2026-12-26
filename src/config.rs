@@ -117,6 +117,30 @@ pub struct Remote {
     pub url: String,
     #[serde(default)]
     pub auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prune: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Keep>,
+}
+
+impl Remote {
+    pub fn new(url: String) -> Self {
+        Self {
+            url,
+            auto: false,
+            endpoint: None,
+            region: None,
+            profile: None,
+            prune: false,
+            keep: None,
+        }
+    }
 }
 
 impl Default for Config {
@@ -201,6 +225,14 @@ impl Config {
         }
         for name in self.shards.keys().chain(&self.shard) {
             check_tag(name).with_context(|| format!("{name:?} cannot be a shard"))?;
+        }
+        for (name, remote) in &self.remotes {
+            let plain = Remote {
+                auto: remote.auto,
+                ..Remote::new(remote.url.clone())
+            };
+            let fits = remote.url.starts_with("s3://") || *remote == plain;
+            ensure!(fits, "remote {name} takes nothing but url and auto");
         }
         for (name, shard) in &self.shards {
             let share = shard.share();
@@ -397,6 +429,7 @@ mod tests {
             "[schedule]\nevery = \"soon\"",
             "[rcon]\naddress = \"a:1\"",
             "exclude = [\"a[\"]",
+            "[remotes.a]\nurl = \"box:smp\"\nprune = true",
             "[shards.a]\ntrim = true",
             "[shards.a]\nx = \"5\"",
             "[shards.a]\nworlds = [\"a[\"]",

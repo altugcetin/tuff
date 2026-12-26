@@ -8,7 +8,7 @@ use anyhow::{Result, bail, ensure};
 use jiff::Timestamp;
 
 use crate::backup::{Options, Outcome, Progress};
-use crate::config::Config;
+use crate::config::{Config, Remote};
 use crate::remote;
 use crate::repo::{Access, Place, Repo, Source};
 use crate::snapshot::Size;
@@ -16,6 +16,7 @@ use crate::sync::Mode;
 use crate::{gc, job, prune, verify};
 
 const TICK: Duration = Duration::from_secs(1);
+const DAY: Duration = Duration::from_hours(24);
 
 struct Daemon<'a> {
     place: &'a Place,
@@ -118,8 +119,12 @@ impl Daemon<'_> {
         self.step("commit", Self::commit);
         for (name, remote) in &self.config.remotes {
             if remote.auto {
-                let work = |daemon: &Self| daemon.push(name, &remote.url);
+                let work = |daemon: &Self| daemon.push(name, remote);
                 self.step(&format!("push to {name}"), work);
+            }
+            if remote.prune {
+                let work = |daemon: &Self| daemon.sweep(name, remote);
+                self.step(&format!("prune {name}"), work);
             }
         }
         if self.config.schedule.prune {
@@ -160,11 +165,11 @@ impl Daemon<'_> {
         Ok(())
     }
 
-    fn push(&self, name: &str, url: &str) -> Result<()> {
+    fn push(&self, name: &str, settings: &Remote) -> Result<()> {
         let repo = Repo::open(&self.place.repo, Access::Read)?;
-        let report = remote::connect(url, Mode::Write, &Arc::default(), |remote| {
-            remote.push(&repo, false)
-        })?;
+        let push = |remote: &mut dyn remote::Remote| remote::push(remote, &repo, false);
+        let home = Some(repo.dir.as_path());
+        let report = remote::connect(settings, Mode::Write, home, &Arc::default(), push)?;
         for note in &report.notes {
             eprintln!("warning: {note}");
         }
@@ -185,21 +190,41 @@ impl Daemon<'_> {
         Ok(())
     }
 
-    fn verify(&self) -> Result<()> {
-        let every = self.config.schedule.verify.0;
-        if every.is_zero() {
+    fn sweep(&self, name: &str, settings: &Remote) -> Result<()> {
+        let marker = format!("pruned-{name}");
+        if !self.due(&marker, DAY)? {
             return Ok(());
         }
-        let path = self.place.repo.join("verified");
-        let now = Timestamp::now();
-        let Some(last) = job::read_time(&path) else {
-            return job::write_time(&path, now);
+        let repo = Repo::open(&self.place.repo, Access::Read)?;
+        let swept = remote::sweep(settings, &repo, false, &Arc::default())?;
+        self.did(&marker)?;
+        let deleted = swept.snapshots.len();
+        if deleted > 0 || swept.freed > 0 {
+            let freed = Size(swept.freed);
+            println!("deleted {deleted} old snapshots in {name}, freed {freed}");
+        }
+        Ok(())
+    }
+
+    fn due(&self, marker: &str, every: Duration) -> Result<bool> {
+        let Some(last) = job::read_time(&self.place.repo.join(marker)) else {
+            self.did(marker)?;
+            return Ok(false);
         };
-        if now < last.saturating_add(every)? {
+        Ok(Timestamp::now() >= last.saturating_add(every)?)
+    }
+
+    fn did(&self, marker: &str) -> Result<()> {
+        job::write_time(&self.place.repo.join(marker), Timestamp::now())
+    }
+
+    fn verify(&self) -> Result<()> {
+        let every = self.config.schedule.verify.0;
+        if every.is_zero() || !self.due("verified", every)? {
             return Ok(());
         }
         let report = verify::run(&self.place.repo, false, false)?;
-        job::write_time(&path, now)?;
+        self.did("verified")?;
         if let Some(problem) = report.problems.first() {
             let count = report.problems.len();
             bail!("{count} problems, the first is: {problem}");

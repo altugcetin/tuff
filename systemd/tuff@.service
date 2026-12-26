@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 User=minecraft
+EnvironmentFile=-/etc/tuff/%i.env
 ExecStart=/usr/local/bin/tuff -C /srv/%I daemon
 Restart=always
 RestartSec=30

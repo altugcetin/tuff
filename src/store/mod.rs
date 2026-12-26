@@ -12,8 +12,8 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
 use self::cache::Cache;
-use self::pack::PackWriter;
-pub use self::pack::{Entry, Pack};
+use self::pack::PackFile;
+pub use self::pack::{Entry, Pack, PackIndex, PackWriter, Sealed};
 use crate::codec::{self, MAX_OBJECT, Packed, Shape};
 use crate::fsutil::{remove_if_exists, sync_dir};
 use crate::id::{Id, IdMap, IdSet};
@@ -49,12 +49,9 @@ pub struct PackInfo {
 impl Index {
     fn add(&mut self, pack: Pack) {
         let number = self.packs.len() as u32;
-        let stored: u64 = pack
-            .entries
-            .iter()
-            .map(|(_, entry)| u64::from(entry.len))
-            .sum();
-        for (id, entry) in pack.entries {
+        let entries = pack.index.entries;
+        let stored: u64 = entries.iter().map(|(_, entry)| u64::from(entry.len)).sum();
+        for (id, entry) in entries {
             let location = Location {
                 pack: number,
                 entry,
@@ -66,7 +63,7 @@ impl Index {
             path: pack.path,
             size: pack.size,
             overhead: pack.size - stored,
-            sequence: pack.sequence,
+            sequence: pack.index.sequence,
         });
     }
 
@@ -97,7 +94,7 @@ impl Index {
 
 #[derive(Default)]
 struct Session {
-    writer: Option<PackWriter>,
+    writer: Option<PackFile>,
     pending: IdSet,
 }
 
@@ -164,7 +161,7 @@ impl Store {
                 Err(error) => broken.push(error),
             }
         }
-        packs.sort_by_key(|pack| (pack.sequence, pack.id));
+        packs.sort_by_key(|pack| (pack.index.sequence, pack.id));
         Ok((packs, broken))
     }
 
@@ -379,10 +376,17 @@ impl Store {
         let mut session = self.session.lock().unwrap();
         if session.writer.is_none() {
             let name = format!("{}-{}.pack", std::process::id(), self.next_sequence());
-            session.writer = Some(PackWriter::create(self.tmp.join(name))?);
+            session.writer = Some(PackFile::create(self.tmp.join(name))?);
         }
         let writer = session.writer.as_mut().unwrap();
-        writer.append(id, packed.encoding, base, raw, &packed.data)?;
+        let entry = Entry {
+            encoding: packed.encoding,
+            base,
+            offset: 0,
+            len: 0,
+            raw: u32::try_from(raw)?,
+        };
+        writer.append(id, &entry, &packed.data)?;
         self.added
             .fetch_add(packed.data.len() as u64, Ordering::Relaxed);
         if writer.size() >= self.pack_size {
@@ -398,7 +402,7 @@ impl Store {
     fn finish(&self, session: &mut Session) -> Result<()> {
         if let Some(writer) = session.writer.take() {
             let pack = writer.finish(&self.packs, self.next_sequence())?;
-            for (id, _) in &pack.entries {
+            for (id, _) in &pack.index.entries {
                 session.pending.remove(id);
             }
             self.index.write().unwrap().add(pack);
@@ -524,7 +528,7 @@ mod tests {
             .unwrap()
             .0
             .iter()
-            .map(|pack| pack.entries.len())
+            .map(|pack| pack.index.entries.len())
             .sum();
         assert_eq!((listed, store.len()), (60, 60));
     }

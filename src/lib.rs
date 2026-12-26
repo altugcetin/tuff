@@ -19,6 +19,7 @@ pub mod region;
 pub mod remote;
 pub mod repo;
 pub mod restore;
+pub mod s3;
 pub mod shard;
 pub mod snapshot;
 pub mod store;

@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -28,8 +29,12 @@ pub struct Entry {
 pub struct Pack {
     pub id: Id,
     pub path: PathBuf,
-    pub sequence: u64,
     pub size: u64,
+    pub index: PackIndex,
+}
+
+pub struct PackIndex {
+    pub sequence: u64,
     pub entries: Vec<(Id, Entry)>,
 }
 
@@ -46,41 +51,68 @@ impl Pack {
             .parse()?;
         let file = File::open(path)?;
         let size = file.metadata()?.len();
+        let read = |range: Range<u64>| {
+            let mut data = vec![0; (range.end - range.start) as usize];
+            file.read_exact_at(&mut data, range.start)?;
+            Ok(data)
+        };
         ensure!(size >= HEADER + TRAILER as u64, "cut short");
-
-        let mut header = [0; HEADER as usize];
-        file.read_exact_at(&mut header, 0)?;
+        let header = read(0..HEADER)?;
         ensure!(&header[..8] == MAGIC, "not a tuff pack");
         ensure!(header[8] == VERSION, "pack version {}", header[8]);
+        let tail = PackIndex::tail(size, TRAILER as u64, read)?;
+        Ok(Self {
+            id,
+            path: path.to_owned(),
+            size,
+            index: PackIndex::parse(&tail, size)?,
+        })
+    }
+}
 
-        let mut trailer = [0; TRAILER];
-        file.read_exact_at(&mut trailer, size - TRAILER as u64)?;
-        let mut trailer = Reader::new(&trailer);
+impl PackIndex {
+    pub fn tail(
+        size: u64,
+        guess: u64,
+        read: impl Fn(Range<u64>) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let trailer = TRAILER as u64;
+        ensure!(size >= HEADER + trailer, "cut short");
+        let guess = guess.clamp(trailer, size - HEADER);
+        let mut tail = read(size - guess..size)?;
+        ensure!(tail.len() as u64 == guess, "cut short");
+        let mut reader = Reader::new(&tail[tail.len() - TRAILER..]);
+        reader.u64()?;
+        let wanted = trailer + u64::from(reader.u32()?);
+        ensure!(tail.ends_with(MAGIC), "cut short");
+        ensure!(wanted <= size - HEADER, "index is out of bounds");
+        if wanted <= guess {
+            return Ok(tail.split_off((guess - wanted) as usize));
+        }
+        let mut whole = read(size - wanted..size - guess)?;
+        whole.append(&mut tail);
+        Ok(whole)
+    }
+
+    pub fn parse(tail: &[u8], size: u64) -> Result<Self> {
+        let at = tail.len().checked_sub(TRAILER).context("cut short")?;
+        let (index, trailer) = tail.split_at(at);
+        let mut trailer = Reader::new(trailer);
         let sequence = trailer.u64()?;
         let len = trailer.u32()?;
         let raw = trailer.u32()?;
         let sum = trailer.id()?;
         ensure!(trailer.take(8)? == MAGIC, "cut short");
-        let start = (size - TRAILER as u64)
-            .checked_sub(len.into())
-            .filter(|&start| start >= HEADER)
-            .context("index is out of bounds")?;
-        let mut index = vec![0; len as usize];
-        file.read_exact_at(&mut index, start)?;
-        ensure!(Id::of(&index) == sum, "index is damaged");
-        let index = zstd::bulk::decompress(&index, raw as usize)?;
-        let entries = read_index(&index, start)?;
-        Ok(Self {
-            id,
-            path: path.to_owned(),
-            sequence,
-            size,
-            entries,
-        })
+        ensure!(len as usize == index.len(), "index is out of bounds");
+        ensure!(Id::of(index) == sum, "index is damaged");
+        let index = zstd::bulk::decompress(index, raw as usize)?;
+        let end = size.checked_sub(tail.len() as u64).context("cut short")?;
+        let entries = read_entries(&index, end)?;
+        Ok(Self { sequence, entries })
     }
 }
 
-fn read_index(index: &[u8], end: u64) -> Result<Vec<(Id, Entry)>> {
+fn read_entries(index: &[u8], end: u64) -> Result<Vec<(Id, Entry)>> {
     let mut reader = Reader::new(index);
     let mut entries = Vec::with_capacity(index.len() / 40);
     let mut offset = HEADER;
@@ -104,20 +136,24 @@ fn read_index(index: &[u8], end: u64) -> Result<Vec<(Id, Entry)>> {
     Ok(entries)
 }
 
-pub struct PackWriter {
-    file: BufWriter<File>,
-    tmp: PathBuf,
+pub struct PackWriter<W> {
+    out: W,
     hasher: blake3::Hasher,
     size: u64,
     entries: Vec<(Id, Entry)>,
 }
 
-impl PackWriter {
-    pub fn create(tmp: PathBuf) -> Result<Self> {
-        let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+pub struct Sealed<W> {
+    pub out: W,
+    pub id: Id,
+    pub size: u64,
+    pub index: PackIndex,
+}
+
+impl<W: Write> PackWriter<W> {
+    pub fn new(out: W) -> Result<Self> {
         let mut writer = Self {
-            file: BufWriter::with_capacity(BUFFER, file),
-            tmp,
+            out,
             hasher: blake3::Hasher::new(),
             size: 0,
             entries: Vec::new(),
@@ -131,27 +167,22 @@ impl PackWriter {
         self.size
     }
 
-    pub fn append(
-        &mut self,
-        id: Id,
-        encoding: Encoding,
-        base: Option<Id>,
-        raw: usize,
-        data: &[u8],
-    ) -> Result<()> {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn append(&mut self, id: Id, entry: &Entry, data: &[u8]) -> Result<()> {
         let entry = Entry {
-            encoding,
-            base,
             offset: self.size,
             len: u32::try_from(data.len())?,
-            raw: u32::try_from(raw)?,
+            ..*entry
         };
         self.write(data)?;
         self.entries.push((id, entry));
         Ok(())
     }
 
-    pub fn finish(mut self, dir: &Path, sequence: u64) -> Result<Pack> {
+    pub fn seal(mut self, sequence: u64) -> Result<Sealed<W>> {
         let mut index = Vec::with_capacity(self.entries.len() * 40);
         for (id, entry) in &self.entries {
             index.put_id(id);
@@ -171,35 +202,74 @@ impl PackWriter {
         trailer.put(MAGIC);
         self.write(&packed)?;
         self.write(&trailer)?;
-        self.file.flush()?;
-        self.file.get_ref().sync_all()?;
-
-        let id = Id(*self.hasher.finalize().as_bytes());
-        let path = dir.join(format!("{id}.pack"));
-        fs::rename(&self.tmp, &path)?;
-        sync_dir(dir)?;
-        Ok(Pack {
-            id,
-            path,
+        let index = PackIndex {
             sequence,
+            entries: self.entries,
+        };
+        Ok(Sealed {
+            out: self.out,
+            id: Id(*self.hasher.finalize().as_bytes()),
             size: self.size,
-            entries: std::mem::take(&mut self.entries),
+            index,
         })
     }
 
     fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.file
-            .write_all(data)
-            .with_context(|| format!("writing {}", self.tmp.display()))?;
+        self.out.write_all(data)?;
         self.hasher.update(data);
         self.size += data.len() as u64;
         Ok(())
     }
 }
 
-impl Drop for PackWriter {
+struct Tmp(PathBuf);
+
+impl Drop for Tmp {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.tmp);
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub struct PackFile {
+    writer: PackWriter<BufWriter<File>>,
+    tmp: Tmp,
+}
+
+impl PackFile {
+    pub fn create(tmp: PathBuf) -> Result<Self> {
+        let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        Ok(Self {
+            tmp: Tmp(tmp),
+            writer: PackWriter::new(BufWriter::with_capacity(BUFFER, file))?,
+        })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.writer.size()
+    }
+
+    pub fn append(&mut self, id: Id, entry: &Entry, data: &[u8]) -> Result<()> {
+        let written = self.writer.append(id, entry, data);
+        written.with_context(|| format!("writing {}", self.tmp.0.display()))
+    }
+
+    pub fn finish(self, dir: &Path, sequence: u64) -> Result<Pack> {
+        let Self { writer, tmp } = self;
+        let write = || -> Result<Pack> {
+            let mut pack = writer.seal(sequence)?;
+            pack.out.flush()?;
+            pack.out.get_ref().sync_all()?;
+            let path = dir.join(format!("{}.pack", pack.id));
+            fs::rename(&tmp.0, &path)?;
+            sync_dir(dir)?;
+            Ok(Pack {
+                id: pack.id,
+                path,
+                size: pack.size,
+                index: pack.index,
+            })
+        };
+        write().with_context(|| format!("writing {}", tmp.0.display()))
     }
 }
 
@@ -208,12 +278,21 @@ mod tests {
     use super::*;
 
     fn sample(dir: &Path) -> Pack {
-        let mut writer = PackWriter::create(dir.join("a.tmp")).unwrap();
+        let mut writer = PackFile::create(dir.join("a.tmp")).unwrap();
         let (a, b) = (Id::of(b"a"), Id::of(b"b"));
-        writer.append(a, Encoding::Raw, None, 5, b"first").unwrap();
-        writer
-            .append(b, Encoding::Delta, Some(a), 900, b"second")
-            .unwrap();
+        let entry = |encoding, base, raw| Entry {
+            encoding,
+            base,
+            offset: 0,
+            len: 0,
+            raw,
+        };
+        let (whole, delta) = (
+            entry(Encoding::Raw, None, 5),
+            entry(Encoding::Delta, Some(a), 900),
+        );
+        writer.append(a, &whole, b"first").unwrap();
+        writer.append(b, &delta, b"second").unwrap();
         writer.finish(dir, 7).unwrap()
     }
 
@@ -223,18 +302,32 @@ mod tests {
         let written = sample(dir.path());
         let read = Pack::open(written.path.clone()).unwrap();
         assert_eq!(
-            (read.id, read.sequence, read.size),
+            (read.id, read.index.sequence, read.size),
             (written.id, 7, written.size)
         );
-        assert_eq!(read.entries, written.entries);
+        assert_eq!(read.index.entries, written.index.entries);
         assert_eq!(read.id, Id::of(&fs::read(&read.path).unwrap()));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
+    fn the_index_is_found_with_any_guess() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = sample(dir.path());
+        let data = fs::read(&pack.path).unwrap();
+        for guess in 0..pack.size + 9 {
+            let read =
+                |range: Range<u64>| Ok(data[range.start as usize..range.end as usize].to_vec());
+            let tail = PackIndex::tail(pack.size, guess, read).unwrap();
+            let index = PackIndex::parse(&tail, pack.size).unwrap();
+            assert_eq!(index.entries, pack.index.entries);
+        }
+    }
+
+    #[test]
     fn an_unfinished_pack_leaves_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        drop(PackWriter::create(dir.path().join("a.tmp")).unwrap());
+        drop(PackFile::create(dir.path().join("a.tmp")).unwrap());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 

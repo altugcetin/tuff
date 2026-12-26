@@ -6,7 +6,7 @@ use jiff::tz::TimeZone;
 
 use super::{local, open};
 use crate::gc::{self, Options};
-use crate::repo::{Access, Place, Repo};
+use crate::repo::{Access, Place, Repo, Snapshots};
 use crate::snapshot::Size;
 use crate::{prune, verify};
 
@@ -26,34 +26,50 @@ pub fn forget(dir: &Path, revisions: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn prune(dir: &Path, dry_run: bool) -> Result<()> {
+pub fn prune(dir: &Path, remote: Option<String>, dry_run: bool) -> Result<()> {
+    if let Some(name) = remote {
+        let (_, repo) = open(dir, Access::Read)?;
+        let swept = super::remote::prune(&repo, name, dry_run)?;
+        print_expired(&swept.snapshots, swept.left, dry_run);
+        if swept.freed > 0 {
+            println!("freed {}", Size(swept.freed));
+        }
+        return Ok(());
+    }
     let access = if dry_run { Access::Read } else { Access::Sweep };
     let (_, repo) = open(dir, access)?;
-    let snapshots = repo.snapshots()?;
+    let mut snapshots = repo.snapshots()?;
     let expired = prune::expired(
         &snapshots,
         &repo.tags()?,
         &repo.config.keep,
         &TimeZone::system(),
     );
-    for (id, snapshot) in snapshots.iter().filter(|(id, _)| expired.contains(id)) {
-        println!(
-            "{}  {}  {}",
-            id.short(),
-            local(snapshot.time),
-            snapshot.message
-        );
-    }
     let left = snapshots.len() - expired.len();
+    snapshots.retain(|(id, _)| expired.contains(id));
+    if !dry_run {
+        for id in &expired {
+            repo.forget(id)?;
+        }
+    }
+    print_expired(&snapshots, left, dry_run);
     if dry_run {
-        println!("would delete {} snapshots and keep {left}", expired.len());
         return Ok(());
     }
-    for id in &expired {
-        repo.forget(id)?;
-    }
-    println!("deleted {} snapshots, {left} left", expired.len());
     collect(&repo, Options::default())
+}
+
+fn print_expired(expired: &Snapshots, left: usize, dry_run: bool) {
+    for (id, snapshot) in expired {
+        let time = local(snapshot.time);
+        println!("{}  {time}  {}", id.short(), snapshot.message);
+    }
+    let count = expired.len();
+    if dry_run {
+        println!("would delete {count} snapshots and keep {left}");
+    } else {
+        println!("deleted {count} snapshots, {left} left");
+    }
 }
 
 pub fn gc(dir: &Path, options: Options) -> Result<()> {

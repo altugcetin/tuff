@@ -9,7 +9,8 @@ use rayon::prelude::*;
 
 use crate::codec::{self, Encoding, MAX_OBJECT};
 use crate::id::{Id, IdMap, IdSet};
-use crate::repo::{self, Access, Repo};
+use crate::repo::{self, Access, Repo, Snapshots};
+use crate::snapshot::Snapshot;
 use crate::store::{Entry, Store};
 use crate::walk::Marks;
 use crate::wire::{Put, Reader};
@@ -63,19 +64,20 @@ pub enum Message {
 }
 
 impl Listing {
+    pub fn new(snapshots: &Snapshots, tags: Vec<(String, Id)>) -> Self {
+        let listed = |(id, snapshot): &(Id, Snapshot)| Listed {
+            id: *id,
+            time: snapshot.time,
+            shard: snapshot.shard.clone(),
+        };
+        Self {
+            snapshots: snapshots.iter().map(listed).collect(),
+            tags,
+        }
+    }
+
     pub fn of(repo: &Repo) -> Result<Self> {
-        let snapshots = repo.snapshots()?;
-        Ok(Self {
-            snapshots: snapshots
-                .into_iter()
-                .map(|(id, snapshot)| Listed {
-                    id,
-                    time: snapshot.time,
-                    shard: snapshot.shard,
-                })
-                .collect(),
-            tags: repo.tags()?,
-        })
+        Ok(Self::new(&repo.snapshots()?, repo.tags()?))
     }
 
     pub fn ids(&self) -> IdSet {
@@ -339,7 +341,7 @@ impl Link {
     }
 }
 
-fn accept(store: &Store, batch: Vec<Object>) -> Result<()> {
+pub fn accept(store: &Store, batch: Vec<Object>) -> Result<()> {
     let mut homes: IdMap<usize> = IdMap::default();
     let mut families: Vec<Vec<Object>> = Vec::new();
     for object in batch {

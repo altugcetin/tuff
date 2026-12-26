@@ -113,6 +113,8 @@ enum Command {
     },
     #[command(about = "Delete snapshots the keep rules no longer need and free their space")]
     Prune {
+        #[arg(help = "Clean up this S3 remote instead of the repository")]
+        remote: Option<String>,
         #[arg(help = "Only show what would be deleted", short = 'n', long)]
         dry_run: bool,
     },
@@ -136,7 +138,7 @@ enum Command {
     Remote {
         #[arg(requires = "url")]
         name: Option<String>,
-        #[arg(help = "A folder, user@host:path or ssh://user@host:port/path")]
+        #[arg(help = "A folder, user@host:path, ssh://user@host:port/path or s3://bucket/folder")]
         url: Option<String>,
         #[arg(
             help = "Let the daemon push to it after every backup",
@@ -144,6 +146,14 @@ enum Command {
             requires = "name"
         )]
         auto: bool,
+        #[arg(
+            help = "Let the daemon delete old snapshots in the bucket once a day",
+            long,
+            requires = "name"
+        )]
+        prune: bool,
+        #[command(flatten)]
+        bucket: remote::BucketArgs,
     },
     #[command(about = "Copy new snapshots to a remote")]
     Push {
@@ -172,6 +182,8 @@ enum Command {
             value_name = "NAME"
         )]
         shard: Option<String>,
+        #[command(flatten)]
+        bucket: remote::BucketArgs,
     },
     #[command(about = "Answer a push or pull on standard input and output")]
     Serve { path: PathBuf },
@@ -202,12 +214,18 @@ pub fn run() -> Result<ExitCode> {
             delete,
         } => tag(dir, name, &revision, delete)?,
         Command::Forget { revisions } => clean::forget(dir, &revisions)?,
-        Command::Prune { dry_run } => clean::prune(dir, dry_run)?,
+        Command::Prune { remote, dry_run } => clean::prune(dir, remote, dry_run)?,
         Command::Gc { full, level } => clean::gc(dir, Options { full, level })?,
         Command::Verify { data, repair } => return clean::verify(dir, data, repair),
         Command::Stats => show::stats(dir)?,
-        Command::Remote { name, url, auto } => match name.zip(url) {
-            Some((name, url)) => remote::add(dir, &name, &url, auto)?,
+        Command::Remote {
+            name,
+            url,
+            auto,
+            prune,
+            bucket,
+        } => match name.zip(url) {
+            Some((name, url)) => remote::add(dir, &name, &url, auto, prune, bucket)?,
             None => remote::list(dir)?,
         },
         Command::Push { remote, all } => remote::push(dir, remote, all)?,
@@ -217,7 +235,8 @@ pub fn run() -> Result<ExitCode> {
             to,
             repo,
             shard,
-        } => remote::clone(&dir.join(to), &url, repo, shard)?,
+            bucket,
+        } => remote::clone(&dir.join(to), &url, repo, shard, bucket)?,
         Command::Serve { path } => remote::serve(&dir.join(path))?,
         Command::Daemon => daemon::run(&Place::find(dir)?, watch_signals()?)?,
     }

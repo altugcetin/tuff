@@ -19,7 +19,7 @@ use crate::tree::Tree;
 
 pub const DIR: &str = ".tuff";
 
-const VERSION: &str = "1\n";
+pub const VERSION: &str = "1\n";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Access {
