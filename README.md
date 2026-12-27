@@ -28,18 +28,21 @@ only change where the file changed. A region file tuff cannot read is kept byte 
 
 ## Numbers
 
-A busy survival server with `.b_linear` files, 56 files, two copies taken four minutes apart. The
-second one had about 1600 changed chunks.
+The worlds of a busy network, 1944 files, most of them `.b_linear`, two copies taken 48 minutes
+apart. In between the servers had written 1.5 GB of these files again.
 
-| | first backup | four minutes later |
+| | first backup | 48 minutes later |
 |---|---|---|
-| copy | 285 MB | 295 MB |
-| `tar` with zstd | about 275 MB | 275 MB |
-| tuff | 155 MB | 266 KB |
-| tuff after `gc --level 19` | 130 MB | |
+| copy | 3.4 GB | 3.1 GB |
+| `tar` with zstd | 2.9 GB | 2.6 GB |
+| tuff | 1.6 GB | 3.6 MB |
 
-The first backup took under 6 seconds, the second one under a second. A 12 GB folder took half a
-minute and 320 MB of memory.
+The first backup took 38 seconds, the second one 4, both with 6 threads and about 700 MB of
+memory. `threads = 2` needs about half of that memory and more than twice the time.
+`tuff gc --level 19` makes a repository about 15 percent smaller, but it is slow.
+
+Large worlds are fine too. With 130,000 files and six million stored objects a commit takes three
+to four seconds when little has changed. Every million objects needs another 90 MB of memory.
 
 ## Install
 
@@ -93,7 +96,8 @@ entities and points of interest in that area go back together.
 
 Region files come back chunk for chunk with the same content, timestamps and compression type, but
 the file itself is packed again and may differ in size. All other files come back byte for byte,
-with their owner, mode and modification time. Extended attributes and hard links are not kept.
+with their owner, mode and modification time. Extended attributes and hard links are not kept, and
+the top folder itself is not part of a snapshot, so check its owner when you restore to a new place.
 
 A link is saved as a link. If your world folder is a link to another disk, tuff warns about it, and
 you should run `tuff init` in the real folder.
@@ -116,8 +120,9 @@ server, which is 3 seconds for `.b_linear`. A chunk that is still not written by
 server is busy generating terrain for example, is in the next snapshot. `save-all flush` leaves
 nothing behind, but it freezes the server until the disk is done.
 
-Folia and its forks may not have `save-all`. tuff warns about it, and the snapshot is then as old
-as the last autosave. Lophine has a `save_all_command` setting to turn it on.
+Without rcon a snapshot is as old as the last autosave, which is every 5 minutes on most servers.
+The same goes for Folia and its forks, which may not have `save-all`. tuff warns about it. Lophine
+has a `save_all_command` setting to turn it on.
 
 Databases that are being written, like the SQLite files of some plugins, need a proper dump:
 
@@ -138,8 +143,9 @@ tuff daemon
 ```
 
 It takes snapshots, pushes them, deletes old ones and checks the repository once a week. There is
-a unit in `systemd/tuff@.service` for servers in `/srv`. Change the user in it, copy it to
-`/etc/systemd/system` and run `systemctl enable --now tuff@smp`.
+a unit in `systemd/tuff@.service` for servers in `/srv`. Change the user in it to one that can read
+the whole server folder, copy it to `/etc/systemd/system` and run `systemctl enable --now tuff@smp`.
+It gives way to the game server when the machine is busy.
 
 The settings are in `config.toml` in the repository. The daemon reads them again before every
 backup.
@@ -199,10 +205,11 @@ tuff -C /mnt/backup/smp join @1d --to /tmp/whole
 other file from the shard that wrote it last, and says so when it had to guess. The result is an
 ordinary world for a single server.
 
-When the servers are on different machines, leave out `--repo` and let all of them push to the same
-remote. Their daemons take the snapshots at the same moment, on the full hour with `every = "1h"`,
-so the clocks should agree. `join` works in the remote repository, and `tuff clone ... --shard west`
-brings back a single server.
+Servers on the same machine should share a repository, so that they are read one after another and
+not all at once. When they are on different machines, leave out `--repo` and let all of them push
+to the same remote. Their daemons take the snapshots at the same moment, on the full hour with
+`every = "1h"`, so the clocks should agree. `join` works in the remote repository, and
+`tuff clone ... --shard west` brings back a single server.
 
 Each shard has a table in `config.toml`, where the area can be changed later:
 

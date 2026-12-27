@@ -25,7 +25,7 @@ const BATCH: u64 = 64 << 20;
 const RANGE: u64 = 8 << 20;
 const GAP: u64 = 64 << 10;
 const INDEX_GUESS: u64 = 64 << 10;
-const INDEXES: usize = 64;
+const INDEXES: usize = 16;
 const ROUNDS: usize = 4;
 const STALE: Duration = Duration::from_hours(24);
 
@@ -281,6 +281,7 @@ impl Bucket {
     }
 
     pub(super) fn refresh(&mut self) -> Result<&Shelf> {
+        self.shelf = None;
         let (retired, _) = self.client.list("retired")?;
         let marked = retired
             .iter()
