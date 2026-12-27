@@ -57,21 +57,15 @@ fn check(repo: &Repo, broken: &[anyhow::Error], data: bool, repair: bool) -> Res
             .push(format!("pack {path}: content is damaged"));
     }
 
-    let suspects: Vec<Id> = store
-        .objects()
-        .into_iter()
-        .map(|(id, _)| id)
-        .filter(|id| {
-            let chain = store.chain(id);
-            let mut packs = chain.iter().filter_map(|(id, _)| store.locate(id));
-            data || packs.any(|at| rotten.contains(&at.pack))
-        })
-        .collect();
-    let lost: IdSet = store
-        .families(suspects)
-        .par_iter()
-        .flat_map_iter(|family| family.iter().filter(|id| store.load(id).is_err()))
-        .copied()
+    let suspects = store.objects(|objects| {
+        let hit = |at: u32| rotten.contains(&objects.pack(at));
+        let suspect = |at: &u32| data || !rotten.is_empty() && objects.chain(*at).any(hit);
+        objects.families(objects.iter().filter(suspect))
+    });
+    let lost: IdSet = suspects
+        .par_chunk_by(|a, b| a.root == b.root)
+        .flat_map_iter(|family| family.iter().map(|member| store.id(member.at)))
+        .filter(|id| store.load(id).is_err())
         .collect();
     if !lost.is_empty() {
         report
@@ -126,11 +120,17 @@ fn salvage(repo: &Repo, packs: &[PackInfo], mut bad: HashSet<u32>, lost: &IdSet)
     if bad.is_empty() {
         return Ok(());
     }
-    for (id, at) in store.objects() {
-        if bad.contains(&at.pack) && !lost.contains(&id) {
-            let (entry, data) = store.read(&id)?;
-            store.replace(id, &entry, data)?;
-        }
+    let homeless = store.objects(|objects| {
+        let good = |at: &u32| bad.contains(&objects.pack(*at));
+        objects
+            .iter()
+            .filter(good)
+            .map(|at| objects.id(at))
+            .collect::<Vec<_>>()
+    });
+    for id in homeless.iter().filter(|id| !lost.contains(id)) {
+        let (entry, data) = store.read(id)?;
+        store.replace(*id, &entry, data)?;
     }
     store.flush()?;
     for &number in &bad {

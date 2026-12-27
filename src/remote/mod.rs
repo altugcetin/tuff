@@ -23,6 +23,8 @@ use crate::store::Store;
 use crate::sync::{Listed, Listing, Mode};
 use crate::walk::Marks;
 
+const GAPS: usize = 1 << 19;
+
 #[derive(Default)]
 pub struct Report {
     pub snapshots: usize,
@@ -53,10 +55,12 @@ impl fmt::Display for Report {
 }
 
 impl Report {
-    fn count(&mut self, repo: &Repo, ids: &[Id]) {
-        let sizes = ids.iter().filter_map(|id| repo.store.locate(id));
-        self.size += sizes.map(|at| u64::from(at.entry.len)).sum::<u64>();
-        self.objects += ids.len();
+    fn count(&mut self, repo: &Repo, sent: &[u32]) {
+        self.size += repo.store.objects(|objects| {
+            let sizes = sent.iter().map(|&at| u64::from(objects.entry(at).len));
+            sizes.sum::<u64>()
+        });
+        self.objects += sent.len();
     }
 }
 
@@ -184,10 +188,13 @@ pub fn pull(remote: &mut dyn Remote, repo: &Repo, all: bool) -> Result<Report> {
     let mut marks = Marks::default();
     let mut asked = Vec::new();
     loop {
-        let gaps: IdSet = texts
-            .iter()
-            .flat_map(|(tree, _)| marks.gaps(repo, *tree))
-            .collect();
+        let mut gaps = IdSet::default();
+        for (tree, _) in &texts {
+            gaps.extend(marks.gaps(repo, *tree));
+            if gaps.len() >= GAPS {
+                break;
+            }
+        }
         let mut gaps: Vec<_> = gaps.into_iter().collect();
         if gaps.is_empty() {
             break;

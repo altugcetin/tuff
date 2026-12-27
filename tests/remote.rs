@@ -185,7 +185,7 @@ fn a_cut_push_goes_on_later() {
         grow(&server, turn);
     }
     remote.tuff(&server, &["remote", "offsite", "box:smp"]);
-    for cut in ["1", "3", "100", "20000", "1500000", "3000000"] {
+    for cut in ["1", "3", "100", "20000", "1500000", "1900000"] {
         let mut command = remote.command(&server, &["push"]);
         let out = command
             .env("CUT", cut)

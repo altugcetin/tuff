@@ -93,7 +93,8 @@ fn damaged_trees_never_crash() {
     server.commit();
     let repo = tuff::repo::Repo::open(&place.repo, tuff::repo::Access::Read).unwrap();
     let mut random = Random(3);
-    let trees = repo.store.objects().into_iter().filter_map(|(id, _)| {
+    let ids = |all: &tuff::store::Objects| all.iter().map(|at| all.id(at)).collect::<Vec<_>>();
+    let trees = repo.store.objects(ids).into_iter().filter_map(|id| {
         repo.tree(&id).ok()?;
         repo.store.load(&id).ok()
     });

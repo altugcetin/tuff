@@ -4,12 +4,13 @@ use anyhow::{Result, ensure};
 
 use crate::id::{Id, IdSet};
 use crate::repo::Repo;
+use crate::store::Numbers;
 use crate::tree::{Entry, Node};
 
 #[derive(Default)]
 pub struct Marks {
     pub trees: IdSet,
-    pub objects: IdSet,
+    pub objects: Numbers,
     pub lost: IdSet,
     pub missing: Vec<(PathBuf, Id)>,
 }
@@ -49,10 +50,11 @@ impl Marks {
                 continue;
             }
             for id in entry.node.objects() {
-                if self.lost.contains(&id) || !repo.store.contains(&id) {
-                    self.missing.push((path.join(&entry.name), id));
-                } else {
-                    self.objects.insert(id);
+                match repo.store.find(&id).filter(|_| !self.lost.contains(&id)) {
+                    Some(at) => {
+                        self.objects.insert(at);
+                    }
+                    None => self.missing.push((path.join(&entry.name), id)),
                 }
             }
         }
@@ -63,8 +65,17 @@ impl Marks {
         self.missing.drain(..).map(|(_, id)| id).collect()
     }
 
-    pub fn into_set(mut self) -> IdSet {
-        self.objects.extend(self.trees);
+    pub fn trees(&self, repo: &Repo) -> Vec<u32> {
+        self.trees
+            .iter()
+            .filter_map(|id| repo.store.find(id))
+            .collect()
+    }
+
+    pub fn into_set(mut self, repo: &Repo) -> Numbers {
+        for at in self.trees(repo) {
+            self.objects.insert(at);
+        }
         self.objects
     }
 }

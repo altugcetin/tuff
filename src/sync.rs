@@ -304,8 +304,8 @@ impl Link {
         }
     }
 
-    pub fn send_objects(&mut self, store: &Store, ids: &[Id]) -> Result<()> {
-        for &id in ids {
+    pub fn send_objects(&mut self, store: &Store, ids: impl IntoIterator<Item = Id>) -> Result<()> {
+        for id in ids {
             let (entry, data) = store.read(&id)?;
             self.put(&Message::Object(Object { id, entry, data }))?;
         }
@@ -431,8 +431,13 @@ fn answer(path: &Path, link: &mut Link) -> Result<()> {
                 ids.retain(|id| !repo.store.contains(id));
                 link.send(&Message::Ids(ids))?;
             }
-            Message::Family(ids) => link.send(&Message::Ids(family(&repo.store, ids)))?,
-            Message::Want(ids) => link.send_objects(&repo.store, &ids)?,
+            Message::Family(ids) => {
+                let ids = ids.iter().filter_map(|id| repo.store.find(id));
+                let family = family(&repo.store, ids);
+                let family = family.iter().map(|&at| repo.store.id(at));
+                link.send(&Message::Ids(family.collect()))?;
+            }
+            Message::Want(ids) => link.send_objects(&repo.store, ids)?,
             Message::Read(id) => link.send(&Message::Snapshot(repo.snapshot_text(&id)?))?,
             Message::Object(first) if writing => {
                 pool.install(|| link.receive_objects(&repo.store, Some(first)))?;
@@ -457,16 +462,12 @@ fn answer(path: &Path, link: &mut Link) -> Result<()> {
     Ok(())
 }
 
-pub fn family(store: &Store, ids: Vec<Id>) -> Vec<Id> {
-    let mut all = IdSet::default();
-    for id in ids {
-        for (id, _) in store.chain(&id) {
-            if !all.insert(id) {
-                break;
-            }
-        }
-    }
-    store.families(all.into_iter().collect()).concat()
+pub fn family(store: &Store, picked: impl IntoIterator<Item = u32>) -> Vec<u32> {
+    let families = store.objects(|objects| {
+        let all = objects.with_bases(picked);
+        objects.families(all.iter())
+    });
+    families.iter().map(|member| member.at).collect()
 }
 
 #[cfg(test)]
@@ -506,7 +507,8 @@ mod tests {
     fn families_arrive_whole() {
         let ((_a, ours), (_b, theirs)) = (store(), store());
         let ids = versions(&ours);
-        let last = family(&ours, vec![ids[19]]);
+        let last = family(&ours, ours.find(&ids[19]));
+        let last: Vec<_> = last.iter().map(|&at| ours.id(at)).collect();
         assert_eq!(last, ids);
         accept(&theirs, last.iter().map(|id| object(&ours, *id)).collect()).unwrap();
         assert_eq!(theirs.load(&ids[19]).unwrap(), ours.load(&ids[19]).unwrap());

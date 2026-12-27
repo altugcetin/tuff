@@ -1,4 +1,5 @@
 mod cache;
+mod index;
 mod pack;
 
 use std::collections::HashSet;
@@ -12,17 +13,19 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
 use self::cache::Cache;
+use self::index::CHAIN_LIMIT;
+pub use self::index::{Member, Numbers, Objects};
 use self::pack::PackFile;
 pub use self::pack::{Entry, Pack, PackIndex, PackWriter, Sealed};
 use crate::codec::{self, MAX_OBJECT, Packed, Shape};
 use crate::fsutil::{remove_if_exists, sync_dir};
-use crate::id::{Id, IdMap, IdSet};
+use crate::id::{Id, IdSet};
 
 pub const MAX_DEPTH: usize = 32;
 
 const PACK_SIZE: u64 = 256 << 20;
-const CACHE_SIZE: usize = 256 << 20;
-const CHAIN_LIMIT: usize = 4096;
+const CACHE_SIZE: usize = 128 << 20;
+const BATCH: usize = 8;
 const SMALL: usize = 64 << 10;
 
 #[derive(Clone, Copy)]
@@ -33,7 +36,7 @@ pub struct Location {
 
 #[derive(Default)]
 struct Index {
-    objects: IdMap<Location>,
+    objects: Objects,
     packs: Vec<PackInfo>,
 }
 
@@ -49,46 +52,32 @@ pub struct PackInfo {
 impl Index {
     fn add(&mut self, pack: Pack) {
         let number = self.packs.len() as u32;
-        let entries = pack.index.entries;
-        let stored: u64 = entries.iter().map(|(_, entry)| u64::from(entry.len)).sum();
-        for (id, entry) in entries {
-            let location = Location {
-                pack: number,
-                entry,
-            };
-            self.objects.insert(id, location);
+        let age = (pack.index.sequence, pack.id);
+        for (id, entry) in pack.index.entries() {
+            let rival = self.objects.find(&id).map(|at| self.objects.pack(at));
+            let newer = rival.is_none_or(|rival| {
+                let rival = &self.packs[rival as usize];
+                (rival.sequence, rival.id) < age
+            });
+            if newer {
+                self.objects.insert(id, number, &entry);
+            }
         }
         self.packs.push(PackInfo {
             id: pack.id,
             path: pack.path,
             size: pack.size,
-            overhead: pack.size - stored,
+            overhead: pack.size - pack.index.stored,
             sequence: pack.index.sequence,
         });
     }
 
-    fn drop_orphans(&mut self) {
-        let mut rooted: IdMap<bool> = IdMap::default();
-        let mut path = Vec::new();
-        for id in self.objects.keys() {
-            let mut at = Some(*id);
-            let whole = loop {
-                let Some(id) = at else { break true };
-                if let Some(&known) = rooted.get(&id) {
-                    break known;
-                }
-                let Some(location) = self.objects.get(&id) else {
-                    break false;
-                };
-                rooted.insert(id, false);
-                path.push(id);
-                at = location.entry.base;
-            };
-            for id in path.drain(..) {
-                rooted.insert(id, whole);
-            }
-        }
-        self.objects.retain(|id, _| rooted[id]);
+    fn locate(&self, id: &Id) -> Option<Location> {
+        let at = self.objects.find(id)?;
+        Some(Location {
+            pack: self.objects.pack(at),
+            entry: self.objects.entry(at),
+        })
     }
 }
 
@@ -130,47 +119,36 @@ impl Store {
     }
 
     pub fn open(dir: &Path, level: i32) -> Result<Self> {
-        let (packs, broken) = Self::scan(dir)?;
-        if let Some(error) = broken.into_iter().next() {
-            return Err(error.context("run `tuff verify --repair`"));
+        let (store, broken) = Self::open_damaged(dir, level)?;
+        match broken.into_iter().next() {
+            Some(error) => Err(error.context("run `tuff verify --repair`")),
+            None => Ok(store),
         }
-        Ok(Self::with_packs(dir, level, packs))
     }
 
     pub fn open_damaged(dir: &Path, level: i32) -> Result<(Self, Vec<anyhow::Error>)> {
-        let (packs, broken) = Self::scan(dir)?;
-        Ok((Self::with_packs(dir, level, packs), broken))
-    }
-
-    fn scan(dir: &Path) -> Result<(Vec<Pack>, Vec<anyhow::Error>)> {
         let packs = dir.join("packs");
         let files = fs::read_dir(&packs)
-            .and_then(|files| files.collect::<Result<Vec<_>, _>>())
-            .with_context(|| format!("reading {}", packs.display()))?;
-        let results: Vec<_> = files
-            .par_iter()
-            .map(fs::DirEntry::path)
-            .filter(|path| path.extension().is_some_and(|name| name == "pack"))
-            .map(Pack::open)
-            .collect();
-        let mut packs = Vec::with_capacity(results.len());
+            .and_then(|files| files.map(|file| Ok(file?.path())).collect())
+            .with_context(|| format!("reading {}", packs.display()));
+        let mut files: Vec<_> = files?;
+        files.retain(|path| path.extension().is_some_and(|name| name == "pack"));
+        files.sort();
+
+        let mut index = Index::default();
         let mut broken = Vec::new();
-        for result in results {
-            match result {
-                Ok(pack) => packs.push(pack),
-                Err(error) => broken.push(error),
+        for batch in files.chunks(BATCH) {
+            let opened: Vec<_> = batch.par_iter().map(|path| Pack::open(path)).collect();
+            for pack in opened {
+                match pack {
+                    Ok(pack) => index.add(pack),
+                    Err(error) => broken.push(error),
+                }
             }
         }
-        packs.sort_by_key(|pack| (pack.index.sequence, pack.id));
-        Ok((packs, broken))
-    }
-
-    fn with_packs(dir: &Path, level: i32, packs: Vec<Pack>) -> Self {
-        let mut index = Index::default();
-        packs.into_iter().for_each(|pack| index.add(pack));
-        index.drop_orphans();
-        Self {
-            packs: dir.join("packs"),
+        index.objects.drop_orphans();
+        let store = Self {
+            packs,
             tmp: dir.join("tmp"),
             level,
             pack_size: PACK_SIZE,
@@ -178,7 +156,8 @@ impl Store {
             session: Mutex::default(),
             cache: Mutex::new(Cache::new(CACHE_SIZE)),
             added: AtomicU64::new(0),
-        }
+        };
+        Ok((store, broken))
     }
 
     pub fn clean(&self) -> Result<()> {
@@ -201,12 +180,19 @@ impl Store {
     }
 
     pub fn locate(&self, id: &Id) -> Option<Location> {
-        self.index.read().unwrap().objects.get(id).copied()
+        self.index.read().unwrap().locate(id)
     }
 
-    pub fn objects(&self) -> Vec<(Id, Location)> {
-        let index = self.index.read().unwrap();
-        index.objects.iter().map(|(id, at)| (*id, *at)).collect()
+    pub fn find(&self, id: &Id) -> Option<u32> {
+        self.index.read().unwrap().objects.find(id)
+    }
+
+    pub fn id(&self, at: u32) -> Id {
+        self.index.read().unwrap().objects.id(at)
+    }
+
+    pub fn objects<T>(&self, look: impl FnOnce(&Objects) -> T) -> T {
+        look(&self.index.read().unwrap().objects)
     }
 
     pub fn packs(&self) -> Vec<PackInfo> {
@@ -215,7 +201,7 @@ impl Store {
 
     pub fn contains(&self, id: &Id) -> bool {
         let session = self.session.lock().unwrap();
-        session.pending.contains(id) || self.index.read().unwrap().objects.contains_key(id)
+        session.pending.contains(id) || self.find(id).is_some()
     }
 
     pub fn load(&self, id: &Id) -> Result<Arc<Vec<u8>>> {
@@ -262,11 +248,10 @@ impl Store {
     pub fn read(&self, id: &Id) -> Result<(Entry, Vec<u8>)> {
         let (entry, path) = {
             let index = self.index.read().unwrap();
-            let at = index
-                .objects
-                .get(id)
+            let Location { pack, entry } = index
+                .locate(id)
                 .with_context(|| format!("{id} is missing"))?;
-            (at.entry, index.packs[at.pack as usize].path.clone())
+            (entry, index.packs[pack as usize].path.clone())
         };
         let mut data = vec![0; entry.len as usize];
         File::open(&path)
@@ -275,48 +260,22 @@ impl Store {
         Ok((entry, data))
     }
 
-    pub fn chain(&self, id: &Id) -> Vec<(Id, Entry)> {
-        let index = self.index.read().unwrap();
-        let mut chain = Vec::new();
-        let mut at = Some(*id);
-        while let Some(id) = at
-            && let Some(location) = index.objects.get(&id)
-            && chain.len() < CHAIN_LIMIT
-        {
-            chain.push((id, location.entry));
-            at = location.entry.base;
-        }
-        chain
-    }
-
-    pub fn families(&self, ids: Vec<Id>) -> Vec<Vec<Id>> {
-        let mut keyed: Vec<_> = ids
-            .into_par_iter()
-            .map(|id| {
-                let chain = self.chain(&id);
-                (chain.last().map(|(root, _)| *root), chain.len(), id)
-            })
-            .collect();
-        keyed.par_sort_unstable();
-        keyed
-            .chunk_by(|a, b| a.0 == b.0)
-            .map(|family| family.iter().map(|(_, _, id)| *id).collect())
-            .collect()
-    }
-
     pub fn base(&self, id: &Id) -> Result<Option<Base>> {
-        let chain = self.chain(id);
-        let Some((root, _)) = chain.last() else {
-            return Ok(None);
-        };
-        let id = if chain.len() > MAX_DEPTH { root } else { id };
-        self.exact_base(id).map(Some)
+        let near = self.objects(|objects| {
+            let at = objects.find(id)?;
+            let (depth, root) = objects.chain(at).enumerate().last()?;
+            Some(objects.id(if depth < MAX_DEPTH { at } else { root }))
+        });
+        near.map(|id| self.exact_base(&id)).transpose()
     }
 
     pub fn exact_base(&self, id: &Id) -> Result<Base> {
-        let chain = self.chain(id);
-        let (_, root) = chain.last().with_context(|| format!("{id} is missing"))?;
-        Ok(Base::new(*id, self.load(id)?, root.len as usize))
+        let stored = self.objects(|objects| {
+            let root = objects.chain(objects.find(id)?).last()?;
+            Some(objects.entry(root).len)
+        });
+        let stored = stored.with_context(|| format!("{id} is missing"))?;
+        Ok(Base::new(*id, self.load(id)?, stored as usize))
     }
 
     pub fn put(&self, raw: &[u8], shape: Shape, base: Option<&Base>) -> Result<Id> {
@@ -345,7 +304,7 @@ impl Store {
 
     fn claim(&self, id: Id) -> bool {
         let mut session = self.session.lock().unwrap();
-        !self.index.read().unwrap().objects.contains_key(&id) && session.pending.insert(id)
+        self.find(&id).is_none() && session.pending.insert(id)
     }
 
     pub fn encode(
@@ -402,8 +361,8 @@ impl Store {
     fn finish(&self, session: &mut Session) -> Result<()> {
         if let Some(writer) = session.writer.take() {
             let pack = writer.finish(&self.packs, self.next_sequence())?;
-            for (id, _) in &pack.index.entries {
-                session.pending.remove(id);
+            for (id, _) in pack.index.entries() {
+                session.pending.remove(&id);
             }
             self.index.write().unwrap().add(pack);
         }
@@ -415,8 +374,8 @@ impl Store {
         for &victim in victims {
             remove_if_exists(&index.packs[victim as usize].path)?;
         }
-        index.objects.retain(|_, at| !victims.contains(&at.pack));
-        index.drop_orphans();
+        index.objects.retain(|pack| !victims.contains(&pack));
+        index.objects.drop_orphans();
         for &victim in victims {
             let pack = &mut index.packs[victim as usize];
             (pack.size, pack.overhead) = (0, 0);
@@ -486,10 +445,11 @@ mod tests {
             versions.push((id, raw));
         }
         let store = Store::open(dir.path(), 3).unwrap();
-        let full = versions.iter().filter(|(id, _)| store.chain(id).len() == 1);
+        let depth = |id| store.objects(|all| all.chain(all.find(id).unwrap()).count());
+        let full = versions.iter().filter(|(id, _)| depth(id) == 1);
         assert_eq!(full.count(), 1);
         for (id, raw) in &versions {
-            assert!(store.chain(id).len() <= MAX_DEPTH + 1);
+            assert!(depth(id) <= MAX_DEPTH + 1);
             assert_eq!(*store.load(id).unwrap(), *raw);
         }
     }
@@ -511,7 +471,7 @@ mod tests {
 
     #[test]
     fn threads_share_a_store() {
-        let (dir, mut store) = store();
+        let (_dir, mut store) = store();
         store.pack_size = 5_000;
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -524,12 +484,11 @@ mod tests {
             }
         });
         store.flush().unwrap();
-        let listed: usize = Store::scan(dir.path())
-            .unwrap()
-            .0
+        let packs = store.packs();
+        let entries = packs
             .iter()
-            .map(|pack| pack.index.entries.len())
-            .sum();
+            .map(|pack| Pack::open(&pack.path).unwrap().index.entries().count());
+        let listed: usize = entries.sum();
         assert_eq!((listed, store.len()), (60, 60));
     }
 

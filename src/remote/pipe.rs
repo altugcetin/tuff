@@ -118,12 +118,18 @@ impl Pipe {
         })
     }
 
-    fn send_objects(&mut self, repo: &Repo, ids: Vec<Id>, report: &mut Report) -> Result<()> {
-        let all = sync::family(&repo.store, ids);
+    fn send_objects(
+        &mut self,
+        repo: &Repo,
+        picked: impl IntoIterator<Item = u32>,
+        report: &mut Report,
+    ) -> Result<()> {
+        let store = &repo.store;
         let mut missing = Vec::new();
-        for ids in all.chunks(IDS) {
-            match self.link.ask(&Message::Missing(ids.to_vec()))? {
-                Message::Ids(ids) => missing.extend(ids),
+        for part in sync::family(store, picked).chunks(IDS) {
+            let ids = part.iter().map(|&at| store.id(at)).collect();
+            match self.link.ask(&Message::Missing(ids))? {
+                Message::Ids(ids) => missing.extend(ids.iter().filter_map(|id| store.find(id))),
                 _ => bail!("the remote answers strangely"),
             }
         }
@@ -131,7 +137,8 @@ impl Pipe {
             return Ok(());
         }
         report.count(repo, &missing);
-        self.link.send_objects(&repo.store, &missing)?;
+        let missing = missing.iter().map(|&at| store.id(at));
+        self.link.send_objects(store, missing)?;
         self.expect_done()
     }
 
@@ -178,9 +185,8 @@ impl Remote for Pipe {
                 known.add(repo, snapshot.tree, Path::new(""));
             }
         }
-        let known = known.into_set();
-        let new = marks.into_set().into_iter();
-        let new = new.filter(|id| !known.contains(id)).collect();
+        let (known, all) = (known.into_set(repo), marks.into_set(repo));
+        let new = all.iter().filter(|&at| !known.contains(at));
         self.send_objects(repo, new, report)
     }
 
@@ -191,7 +197,8 @@ impl Remote for Pipe {
             match self.link.ask(&message)? {
                 Message::Done => return Ok(()),
                 Message::Ids(ids) if ids != asked => {
-                    self.send_objects(repo, ids.clone(), report)?;
+                    let missing = ids.iter().filter_map(|id| repo.store.find(id));
+                    self.send_objects(repo, missing, report)?;
                     asked = ids;
                 }
                 _ => bail!("the remote does not accept snapshot {}", id.short()),

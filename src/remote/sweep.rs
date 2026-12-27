@@ -7,13 +7,13 @@ use jiff::SignedDuration;
 use jiff::tz::TimeZone;
 use rayon::prelude::*;
 
-use super::bucket::{At, Bucket, Shelf, pack_name};
+use super::bucket::{Bucket, Shelf, pack_name};
 use super::{Remote, Report};
 use crate::config::Keep;
 use crate::id::{Id, IdSet};
 use crate::prune::expired;
 use crate::repo::{Repo, Snapshots};
-use crate::store::{PackWriter, Store};
+use crate::store::{Numbers, PackWriter, Store};
 use crate::tree::{Node, Tree};
 
 const GRACE: SignedDuration = SignedDuration::from_hours(24);
@@ -61,19 +61,21 @@ impl Bucket {
             self.client.delete(&format!("snapshots/{id}"))?;
         }
 
-        let shelf = self.shelf()?;
+        let shelf = self.shelf.as_ref().context("the packs are not listed")?;
         let victims = choose(shelf, &live);
-        let mut moved: BTreeMap<usize, Vec<(Id, At)>> = BTreeMap::new();
-        for id in live {
-            let at = shelf.objects[&id];
-            if victims.contains(&at.pack) || shelf.packs[at.pack].retired.is_some() {
-                moved.entry(at.pack).or_default().push((id, at));
+        let mut moved: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for at in live.iter() {
+            let pack = shelf.objects.pack(at);
+            if victims.contains(&pack) || shelf.pack(at).retired.is_some() {
+                moved.entry(pack).or_default().push(at);
             }
         }
-        self.rewrite(moved)?;
+        self.rewrite(shelf, moved)?;
 
-        let shelf = self.shelf()?;
-        let retire: Vec<_> = victims.iter().map(|&at| shelf.packs[at].id).collect();
+        let retire: Vec<_> = victims
+            .iter()
+            .map(|&at| shelf.packs[at as usize].id)
+            .collect();
         let old = shelf.packs.iter().filter(|pack| {
             let retired = pack.retired;
             retired.is_some_and(|time| shelf.now.duration_since(time) >= GRACE)
@@ -93,7 +95,7 @@ impl Bucket {
         Ok(swept)
     }
 
-    fn live(&mut self, repo: &Repo) -> Result<IdSet> {
+    fn live(&mut self, repo: &Repo) -> Result<Numbers> {
         let cache = self.cache.clone().context("no folder for the trees")?;
         let scratch = Scratch(cache.join(format!("trees-{}", std::process::id())));
         Store::create(&scratch.0)?;
@@ -108,10 +110,19 @@ impl Bucket {
             Tree::decode(&raw?).with_context(|| format!("tree {id}"))
         };
 
-        let mut live = IdSet::default();
+        let mut live = Numbers::default();
+        let mut lost = 0;
+        let mut note = |shelf: &Shelf, id: &Id| match shelf.objects.find(id) {
+            Some(at) => live.insert(at),
+            None => {
+                lost += 1;
+                false
+            }
+        };
         let mut next: Vec<_> = self.snapshots.iter().map(|(_, one)| one.tree).collect();
         loop {
-            next.retain(|id| live.insert(*id));
+            let shelf = self.shelf()?;
+            next.retain(|id| note(shelf, id));
             if next.is_empty() {
                 break;
             }
@@ -120,71 +131,53 @@ impl Bucket {
             self.fetch(&away, &missing, &mut Report::default())?;
             let trees: Vec<Tree> = next.par_iter().map(load).collect::<Result<_>>()?;
             next.clear();
+            let shelf = self.shelf()?;
             for entry in trees.iter().flat_map(|tree| &tree.entries) {
                 match &entry.node {
                     Node::Dir(id) => next.push(*id),
-                    node => live.extend(node.objects()),
+                    node => node.objects().for_each(|id| {
+                        note(shelf, &id);
+                    }),
                 }
             }
         }
-
-        let shelf = self.shelf()?;
-        let mut bases = Vec::new();
-        let mut lost = 0;
-        for id in &live {
-            let mut next = Some(*id);
-            while let Some(id) = next {
-                let Some(at) = shelf.objects.get(&id) else {
-                    lost += 1;
-                    break;
-                };
-                next = at.entry.base.filter(|base| !live.contains(base));
-                bases.extend(next);
-            }
-        }
         ensure!(lost == 0, "the bucket lacks {lost} objects");
-        live.extend(bases);
-        Ok(live)
+        Ok(self.shelf()?.objects.with_bases(live.iter()))
     }
 
-    fn rewrite(&mut self, moved: BTreeMap<usize, Vec<(Id, At)>>) -> Result<()> {
-        let shelf = self.shelf()?;
+    fn rewrite(&self, shelf: &Shelf, moved: BTreeMap<u32, Vec<u32>>) -> Result<()> {
+        let all = &shelf.objects;
         let mut sequence = shelf.next_sequence();
-        let sources: Vec<_> = moved
-            .into_iter()
-            .map(|(pack, objects)| (shelf.packs[pack].id, objects))
-            .collect();
         let mut writer = PackWriter::new(Vec::new())?;
-        let mut sent = Vec::new();
-        for (pack, mut objects) in sources {
+        for (pack, mut objects) in moved {
+            let pack = shelf.packs[pack as usize].id;
             let name = pack_name(&pack);
             let data = self.client.get(&name)?;
             let data = data.with_context(|| format!("{name} is gone"))?;
             ensure!(Id::of(&data) == pack, "{name} is damaged");
-            objects.sort_unstable_by_key(|(_, at)| at.entry.offset);
-            for (id, At { entry, .. }) in objects {
+            objects.sort_unstable_by_key(|&at| all.entry(at).offset);
+            for at in objects {
+                let entry = all.entry(at);
                 let start = entry.offset as usize;
-                writer.append(id, &entry, &data[start..start + entry.len as usize])?;
+                writer.append(all.id(at), &entry, &data[start..start + entry.len as usize])?;
             }
             if writer.size() >= PACK_SIZE {
                 let full = std::mem::replace(&mut writer, PackWriter::new(Vec::new())?);
-                sent.push(self.upload(full.seal(sequence)?)?);
+                self.upload(full.seal(sequence)?)?;
                 sequence += 1;
             }
         }
         if !writer.is_empty() {
-            sent.push(self.upload(writer.seal(sequence)?)?);
+            self.upload(writer.seal(sequence)?)?;
         }
-        self.learn(sent);
         Ok(())
     }
 }
 
-fn choose(shelf: &Shelf, live: &IdSet) -> HashSet<usize> {
+fn choose(shelf: &Shelf, live: &Numbers) -> HashSet<u32> {
     let mut used = vec![0; shelf.packs.len()];
-    for id in live {
-        let at = &shelf.objects[id];
-        used[at.pack] += u64::from(at.entry.len);
+    for at in live.iter() {
+        used[shelf.objects.pack(at) as usize] += u64::from(shelf.objects.entry(at).len);
     }
     let settled = shelf.packs.iter().enumerate().filter(|(_, pack)| {
         pack.retired.is_none() && shelf.now.duration_since(pack.modified) >= GRACE
@@ -193,10 +186,8 @@ fn choose(shelf: &Shelf, live: &IdSet) -> HashSet<usize> {
     let small = settled.iter().filter(|(_, pack)| pack.size < SMALL_PACK);
     let merge = small.count() > MANY_SMALL;
     let chosen = settled.into_iter().filter(|(at, pack)| {
-        let entries = pack.index.entries.iter();
-        let stored: u64 = entries.map(|(_, entry)| u64::from(entry.len)).sum();
-        let waste = stored - used[*at];
-        waste as f64 > stored as f64 * WASTE || merge && pack.size < SMALL_PACK
+        let waste = pack.stored - used[*at];
+        waste as f64 > pack.stored as f64 * WASTE || merge && pack.size < SMALL_PACK
     });
-    chosen.map(|(at, _)| at).collect()
+    chosen.map(|(at, _)| at as u32).collect()
 }

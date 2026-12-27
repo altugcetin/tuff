@@ -13,10 +13,10 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use super::{Remote, Report};
 use crate::config;
-use crate::id::{Id, IdMap, IdSet};
+use crate::id::{Id, IdMap};
 use crate::repo::{Repo, Snapshots, VERSION, parse_snapshot};
 use crate::s3::{CONNECTIONS, Client, Gone};
-use crate::store::{Entry, PackIndex, PackWriter, Sealed, Store};
+use crate::store::{Entry, Numbers, Objects, PackIndex, PackWriter, Sealed, Store};
 use crate::sync::{self, Listing, Mode, Object};
 use crate::walk::Marks;
 
@@ -25,6 +25,7 @@ const BATCH: u64 = 64 << 20;
 const RANGE: u64 = 8 << 20;
 const GAP: u64 = 64 << 10;
 const INDEX_GUESS: u64 = 64 << 10;
+const INDEXES: usize = 64;
 const ROUNDS: usize = 4;
 const STALE: Duration = Duration::from_hours(24);
 
@@ -35,13 +36,12 @@ pub struct Bucket {
     pub(super) cache: Option<PathBuf>,
     theirs: Listing,
     texts: IdMap<String>,
-    indexes: IdMap<Arc<PackIndex>>,
-    shelf: Option<Shelf>,
+    pub(super) shelf: Option<Shelf>,
 }
 
 pub(super) struct Shelf {
     pub packs: Vec<Stored>,
-    pub objects: IdMap<At>,
+    pub objects: Objects,
     pub leftovers: Vec<Id>,
     pub now: Timestamp,
 }
@@ -51,21 +51,16 @@ pub(super) struct Stored {
     pub size: u64,
     pub modified: Timestamp,
     pub retired: Option<Timestamp>,
-    pub index: Arc<PackIndex>,
+    pub sequence: u64,
+    pub stored: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct At {
-    pub pack: usize,
-    pub entry: Entry,
-    pub safe: bool,
-    rank: usize,
-}
+type Waiting = Vec<(Id, u32, Entry)>;
 
 struct Part<'a> {
-    pack: Id,
+    pack: u32,
     range: Range<u64>,
-    objects: &'a [(Id, At)],
+    objects: &'a [u32],
 }
 
 pub(super) fn pack_name(id: &Id) -> String {
@@ -73,45 +68,45 @@ pub(super) fn pack_name(id: &Id) -> String {
 }
 
 impl Shelf {
-    fn new(packs: Vec<Stored>, leftovers: Vec<Id>, now: Timestamp) -> Self {
-        let mut shelf = Self {
-            packs,
-            objects: IdMap::default(),
-            leftovers,
-            now,
-        };
+    fn fill(
+        &mut self,
+        read: impl Fn(&[Stored], &[u32]) -> Result<Vec<(u32, PackIndex)>>,
+    ) -> Result<()> {
+        let safe = self.packs.iter().take_while(|pack| pack.retired.is_none());
+        let safe = safe.count() as u32;
         let mut waiting = Vec::new();
-        shelf.put(&mut waiting, true);
-        shelf.put(&mut waiting, false);
-        shelf
+        for numbers in [0..safe, safe..self.packs.len() as u32] {
+            let numbers: Vec<_> = numbers.collect();
+            for batch in numbers.chunks(INDEXES) {
+                for (number, index) in read(&self.packs, batch)? {
+                    for (id, entry) in index.entries() {
+                        self.put(&mut waiting, id, number, entry);
+                    }
+                }
+            }
+            self.settle(&mut waiting);
+        }
+        Ok(())
     }
 
-    fn put(&mut self, waiting: &mut Vec<(Id, usize, Entry)>, safe: bool) {
-        for (pack, stored) in self.packs.iter().enumerate() {
-            if stored.retired.is_none() == safe {
-                let entries = stored.index.entries.iter();
-                waiting.extend(entries.map(|(id, entry)| (*id, pack, *entry)));
-            }
+    fn put(&mut self, waiting: &mut Waiting, id: Id, pack: u32, entry: Entry) {
+        if self.objects.find(&id).is_some() {
+            return;
         }
+        let base = entry.base.as_ref();
+        if base.is_none_or(|base| self.objects.find(base).is_some()) {
+            self.objects.insert(id, pack, &entry);
+        } else {
+            waiting.push((id, pack, entry));
+        }
+    }
+
+    fn settle(&mut self, waiting: &mut Waiting) {
         loop {
             let before = waiting.len();
-            waiting.retain(|(id, pack, entry)| {
-                if self.objects.contains_key(id) {
-                    return false;
-                }
-                let base = entry.base.as_ref();
-                let fits = base.is_none_or(|base| self.objects.contains_key(base));
-                if fits {
-                    let at = At {
-                        pack: *pack,
-                        entry: *entry,
-                        safe,
-                        rank: self.objects.len(),
-                    };
-                    self.objects.insert(*id, at);
-                }
-                !fits
-            });
+            for (id, pack, entry) in std::mem::take(waiting) {
+                self.put(waiting, id, pack, entry);
+            }
             if waiting.len() == before {
                 return;
             }
@@ -119,12 +114,32 @@ impl Shelf {
     }
 
     pub fn holds(&self, id: &Id) -> bool {
-        self.objects.get(id).is_some_and(|at| at.safe)
+        let safe = |at| self.pack(at).retired.is_none();
+        let at = self.objects.find(id);
+        at.is_some_and(|at| self.objects.chain(at).all(safe))
+    }
+
+    pub fn pack(&self, at: u32) -> &Stored {
+        &self.packs[self.objects.pack(at) as usize]
     }
 
     pub fn next_sequence(&self) -> u64 {
-        let newest = self.packs.iter().map(|pack| pack.index.sequence).max();
+        let newest = self.packs.iter().map(|pack| pack.sequence).max();
         newest.map_or(1, |sequence| sequence + 1)
+    }
+
+    fn lineup(&self, wanted: &Numbers) -> Vec<u32> {
+        let mut sorted: Vec<_> = wanted.iter().collect();
+        sorted.sort_unstable_by_key(|&at| (self.objects.pack(at), self.objects.entry(at).offset));
+        let mut done = Numbers::default();
+        let mut order = Vec::with_capacity(sorted.len());
+        for at in sorted {
+            let from = order.len();
+            let chain = self.objects.chain(at);
+            order.extend(chain.take_while(|&at| wanted.contains(at) && done.insert(at)));
+            order[from..].reverse();
+        }
+        order
     }
 }
 
@@ -156,7 +171,6 @@ impl Bucket {
             cache,
             theirs: Listing::default(),
             texts: IdMap::default(),
-            indexes: IdMap::default(),
             shelf: None,
         };
         bucket.read_listing()?;
@@ -281,30 +295,36 @@ impl Bucket {
             else {
                 return Ok(None);
             };
-            let index = match self.indexes.get(&id) {
-                Some(index) => Arc::clone(index),
-                None => match self.read_index(&id, file.size)? {
-                    Some(index) => Arc::new(index),
-                    None => return Ok(None),
-                },
-            };
-            Ok(Some(Stored {
+            let index = self.read_index(&id, file.size)?;
+            Ok(index.map(|index| Stored {
                 id,
                 size: file.size,
                 modified: file.modified,
                 retired: marked.get(&id).copied(),
-                index,
+                sequence: index.sequence,
+                stored: index.stored,
             }))
         });
         let mut packs = packs?;
-        packs.sort_by_key(|pack| (pack.index.sequence, pack.id));
+        packs.sort_by_key(|pack| (pack.retired.is_some(), pack.sequence, pack.id));
         for pack in &packs {
             marked.remove(&pack.id);
-            self.indexes.insert(pack.id, Arc::clone(&pack.index));
         }
         self.tidy(&packs)?;
-        let leftovers = marked.into_keys().collect();
-        Ok(self.shelf.insert(Shelf::new(packs, leftovers, now)))
+        let mut shelf = Shelf {
+            packs,
+            objects: Objects::default(),
+            leftovers: marked.into_keys().collect(),
+            now,
+        };
+        shelf.fill(|packs, numbers| {
+            self.load_all(numbers, |&number| {
+                let pack = &packs[number as usize];
+                let index = self.read_index(&pack.id, pack.size)?;
+                Ok(index.map(|index| (number, index)))
+            })
+        })?;
+        Ok(self.shelf.insert(shelf))
     }
 
     fn read_index(&self, id: &Id, size: u64) -> Result<Option<PackIndex>> {
@@ -326,47 +346,42 @@ impl Bucket {
         Ok(self.shelf.as_ref().unwrap())
     }
 
-    pub(super) fn upload(&self, pack: Sealed<Vec<u8>>) -> Result<(Id, Arc<PackIndex>)> {
+    pub(super) fn upload(&self, pack: Sealed<Vec<u8>>) -> Result<()> {
         self.client.put(&pack_name(&pack.id), &pack.out)?;
         let read =
             |range: Range<u64>| Ok(pack.out[range.start as usize..range.end as usize].to_vec());
         let tail = PackIndex::tail(pack.size, INDEX_GUESS, read)?;
-        self.remember(&index_name(&pack.id), &tail)?;
-        Ok((pack.id, Arc::new(pack.index)))
+        self.remember(&index_name(&pack.id), &tail)
     }
 
-    pub(super) fn learn(&mut self, packs: Vec<(Id, Arc<PackIndex>)>) {
-        self.indexes.extend(packs);
-    }
-
-    fn send_packs(&mut self, repo: &Repo, ids: &[Id]) -> Result<()> {
+    fn send_packs(&mut self, repo: &Repo, missing: &[u32]) -> Result<()> {
         let store = &repo.store;
-        let size = |id: &Id| store.locate(id).map_or(0, |at| at.entry.len);
-        let groups = cut(ids, PACK_SIZE, size);
+        let size = |&at: &u32| store.objects(|objects| objects.entry(at).len);
+        let groups = cut(missing, PACK_SIZE, size);
         let first = self.shelf()?.next_sequence();
-        let send = |(sequence, ids): (u64, &[Id])| {
+        let send = |(sequence, group): (u64, &[u32])| {
             let mut writer = PackWriter::new(Vec::new())?;
-            for id in ids {
-                store.load(id)?;
-                let (entry, data) = store.read(id)?;
-                writer.append(*id, &entry, &data)?;
+            for &at in group {
+                let id = store.id(at);
+                store.load(&id)?;
+                let (entry, data) = store.read(&id)?;
+                writer.append(id, &entry, &data)?;
             }
             self.upload(writer.seal(sequence)?)
         };
         let groups: Vec<_> = (first..).zip(groups).collect();
-        let sent = || groups.into_par_iter().map(send).collect::<Result<_>>();
-        let sent = self.pool.install(sent)?;
-        self.learn(sent);
-        Ok(())
+        let sent = || groups.into_par_iter().try_for_each(send);
+        self.pool.install(sent)
     }
 
-    fn download(&self, shelf: &Shelf, batch: &[(Id, At)]) -> Result<Vec<Object>> {
+    fn download(&self, shelf: &Shelf, batch: &[u32]) -> Result<Vec<Object>> {
+        let objects = &shelf.objects;
         let mut parts: Vec<Part> = Vec::new();
         let mut start = 0;
-        for (at, (_, object)) in batch.iter().enumerate() {
-            let entry = &object.entry;
+        for (at, &object) in batch.iter().enumerate() {
+            let entry = objects.entry(object);
             let end = entry.offset + u64::from(entry.len);
-            let pack = shelf.packs[object.pack].id;
+            let pack = objects.pack(object);
             if let Some(part) = parts.last_mut()
                 && part.pack == pack
                 && (part.range.end..=part.range.end + GAP).contains(&entry.offset)
@@ -387,15 +402,17 @@ impl Bucket {
             let data = if part.range.is_empty() {
                 Vec::new()
             } else {
+                let pack = &shelf.packs[part.pack as usize].id;
                 self.client
-                    .get_range(&pack_name(&part.pack), part.range.clone())?
+                    .get_range(&pack_name(pack), part.range.clone())?
             };
-            let object = |(id, at): &(Id, At)| {
-                let start = (at.entry.offset - part.range.start) as usize;
+            let object = |&at: &u32| {
+                let entry = objects.entry(at);
+                let start = (entry.offset - part.range.start) as usize;
                 Object {
-                    id: *id,
-                    entry: at.entry,
-                    data: data[start..start + at.entry.len as usize].to_vec(),
+                    id: objects.id(at),
+                    entry,
+                    data: data[start..start + entry.len as usize].to_vec(),
                 }
             };
             Ok(Some(part.objects.iter().map(object).collect::<Vec<_>>()))
@@ -437,21 +454,16 @@ impl Remote for Bucket {
     fn fetch(&mut self, store: &Store, ids: &[Id], report: &mut Report) -> Result<()> {
         self.shelf()?;
         let shelf = self.shelf.as_ref().unwrap();
-        let mut wanted: IdMap<At> = IdMap::default();
-        for id in ids {
-            let mut next = Some(*id);
-            while let Some(id) = next
-                && !store.contains(&id)
-                && let Some(at) = shelf.objects.get(&id)
-                && wanted.insert(id, *at).is_none()
-            {
-                next = at.entry.base;
+        let theirs = &shelf.objects;
+        let mut wanted = Numbers::default();
+        for at in ids.iter().filter_map(|id| theirs.find(id)) {
+            for at in theirs.chain(at) {
+                if store.contains(&theirs.id(at)) || !wanted.insert(at) {
+                    break;
+                }
             }
         }
-        let mut wanted: Vec<_> = wanted.into_iter().collect();
-        wanted.sort_unstable_by_key(|(_, at)| at.rank);
-
-        for batch in cut(&wanted, BATCH, |(_, at)| at.entry.len) {
+        for batch in cut(&shelf.lineup(&wanted), BATCH, |&at| theirs.entry(at).len) {
             let objects = self.download(shelf, batch)?;
             let sizes = objects.iter().map(|object| object.data.len() as u64);
             report.size += sizes.sum::<u64>();
@@ -462,13 +474,18 @@ impl Remote for Bucket {
     }
 
     fn send(&mut self, repo: &Repo, marks: Marks, report: &mut Report) -> Result<()> {
-        let mut all = sync::family(&repo.store, marks.trees.into_iter().collect());
-        let first: IdSet = all.iter().copied().collect();
-        let objects = sync::family(&repo.store, marks.objects.into_iter().collect());
-        all.extend(objects.into_iter().filter(|id| !first.contains(id)));
+        let store = &repo.store;
+        let mut all = sync::family(store, marks.trees(repo));
+        let mut first = Numbers::default();
+        for &at in &all {
+            first.insert(at);
+        }
+        let objects = sync::family(store, marks.objects.iter());
+        all.extend(objects.into_iter().filter(|&at| !first.contains(at)));
         for _ in 0..ROUNDS {
             let shelf = self.refresh()?;
-            let missing: Vec<_> = all.iter().filter(|id| !shelf.holds(id)).copied().collect();
+            let missing = all.iter().filter(|&&at| !shelf.holds(&store.id(at)));
+            let missing: Vec<_> = missing.copied().collect();
             if missing.is_empty() {
                 return Ok(());
             }
@@ -504,57 +521,75 @@ mod tests {
         Id::of(name.as_bytes())
     }
 
-    fn pack(sequence: u64, retired: bool, objects: &[(&str, Option<&str>)]) -> Stored {
-        let entry = |base: Option<&str>| Entry {
-            encoding: Encoding::Raw,
-            base: base.map(id),
-            offset: 0,
-            len: 1,
-            raw: 1,
-        };
-        let entries = objects.iter().map(|(name, base)| (id(name), entry(*base)));
-        Stored {
+    type Listed = [(&'static str, Option<&'static str>)];
+
+    fn shelf(packs: &[(u64, bool, &Listed)]) -> Shelf {
+        let stored = |(sequence, retired, _): &(u64, bool, &Listed)| Stored {
             id: id(&sequence.to_string()),
             size: 0,
             modified: Timestamp::now(),
             retired: retired.then(Timestamp::now),
-            index: Arc::new(PackIndex {
-                sequence,
-                entries: entries.collect(),
-            }),
-        }
-    }
-
-    fn shelf(packs: Vec<Stored>) -> Shelf {
-        Shelf::new(packs, Vec::new(), Timestamp::now())
+            sequence: *sequence,
+            stored: 0,
+        };
+        let index = |listed: &Listed| {
+            let mut writer = PackWriter::new(std::io::sink()).unwrap();
+            for (name, base) in listed {
+                let entry = Entry {
+                    encoding: base.map_or(Encoding::Raw, |_| Encoding::Delta),
+                    base: base.map(id),
+                    offset: 0,
+                    len: 1,
+                    raw: 1,
+                };
+                writer.append(id(name), &entry, b"x").unwrap();
+            }
+            writer.seal(1).unwrap().index
+        };
+        let mut shelf = Shelf {
+            packs: packs.iter().map(stored).collect(),
+            objects: Objects::default(),
+            leftovers: Vec::new(),
+            now: Timestamp::now(),
+        };
+        let read = |_: &[Stored], numbers: &[u32]| {
+            let listed = |&at: &u32| (at, index(packs[at as usize].2));
+            Ok(numbers.iter().map(listed).collect())
+        };
+        shelf.fill(read).unwrap();
+        shelf
     }
 
     #[test]
     fn concurrent_pushes_never_make_a_circle() {
-        let shelf = shelf(vec![
-            pack(1, false, &[("a", Some("b"))]),
-            pack(1, false, &[("b", None)]),
-            pack(2, false, &[("b", Some("a"))]),
-            pack(2, false, &[("c", Some("lost")), ("d", Some("a"))]),
+        let shelf = shelf(&[
+            (1, false, &[("a", Some("b"))]),
+            (1, false, &[("b", None)]),
+            (2, false, &[("b", Some("a"))]),
+            (2, false, &[("c", Some("lost")), ("d", Some("a"))]),
         ]);
-        let base = |name: &str| shelf.objects[&id(name)].entry.base;
-        assert_eq!((base("a"), base("b")), (Some(id("b")), None));
-        assert_eq!(base("d"), Some(id("a")));
-        assert!(!shelf.objects.contains_key(&id("c")));
-        assert!(shelf.objects[&id("b")].rank < shelf.objects[&id("a")].rank);
+        let find = |name: &str| shelf.objects.find(&id(name));
+        let [a, b, d] = ["a", "b", "d"].map(|name| find(name).unwrap());
+        assert_eq!(
+            (shelf.objects.base(a), shelf.objects.base(b)),
+            (Some(b), None)
+        );
+        assert_eq!((shelf.objects.base(d), find("c")), (Some(a), None));
+        let all = shelf.objects.with_bases([d]);
+        assert_eq!(shelf.lineup(&all), [b, a, d]);
         assert_eq!(shelf.next_sequence(), 3);
     }
 
     #[test]
     fn retired_packs_can_be_read_but_do_not_count() {
-        let shelf = shelf(vec![
-            pack(1, true, &[("a", None), ("b", None)]),
-            pack(2, false, &[("b", None), ("c", Some("a"))]),
+        let shelf = shelf(&[
+            (2, false, &[("b", None), ("c", Some("a"))]),
+            (1, true, &[("a", None), ("b", None)]),
         ]);
         let holds = |name: &str| shelf.holds(&id(name));
         assert!(!holds("a") && holds("b") && !holds("c"));
         assert_eq!(shelf.objects.len(), 3);
-        assert_eq!(shelf.objects[&id("b")].pack, 1);
+        assert_eq!(shelf.objects.pack(shelf.objects.find(&id("b")).unwrap()), 0);
     }
 
     #[test]

@@ -35,12 +35,13 @@ pub struct Pack {
 
 pub struct PackIndex {
     pub sequence: u64,
-    pub entries: Vec<(Id, Entry)>,
+    pub stored: u64,
+    list: Vec<u8>,
 }
 
 impl Pack {
-    pub fn open(path: PathBuf) -> Result<Self> {
-        Self::read(&path).with_context(|| format!("pack {}", path.display()))
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::read(path).with_context(|| format!("pack {}", path.display()))
     }
 
     fn read(path: &Path) -> Result<Self> {
@@ -57,6 +58,7 @@ impl Pack {
             Ok(data)
         };
         ensure!(size >= HEADER + TRAILER as u64, "cut short");
+        ensure!(size <= u32::MAX.into(), "too large");
         let header = read(0..HEADER)?;
         ensure!(&header[..8] == MAGIC, "not a tuff pack");
         ensure!(header[8] == VERSION, "pack version {}", header[8]);
@@ -105,42 +107,68 @@ impl PackIndex {
         ensure!(trailer.take(8)? == MAGIC, "cut short");
         ensure!(len as usize == index.len(), "index is out of bounds");
         ensure!(Id::of(index) == sum, "index is damaged");
-        let index = zstd::bulk::decompress(index, raw as usize)?;
+        let list = zstd::bulk::decompress(index, raw as usize)?;
         let end = size.checked_sub(tail.len() as u64).context("cut short")?;
-        let entries = read_entries(&index, end)?;
-        Ok(Self { sequence, entries })
+        let mut stored = 0;
+        for entry in Entries::new(&list) {
+            stored += u64::from(entry?.1.len);
+        }
+        let whole = HEADER + stored == end;
+        ensure!(whole, "index does not match the objects");
+        Ok(Self {
+            sequence,
+            stored,
+            list,
+        })
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (Id, Entry)> {
+        Entries::new(&self.list).map_while(Result::ok)
     }
 }
 
-fn read_entries(index: &[u8], end: u64) -> Result<Vec<(Id, Entry)>> {
-    let mut reader = Reader::new(index);
-    let mut entries = Vec::with_capacity(index.len() / 40);
-    let mut offset = HEADER;
-    while !reader.is_empty() {
-        let id = reader.id()?;
-        let encoding = Encoding::from_byte(reader.u8()?)?;
-        let base = encoding.has_base().then(|| reader.id()).transpose()?;
-        let len: u32 = reader.narrow()?;
-        let raw = reader.narrow()?;
+struct Entries<'a> {
+    list: Reader<'a>,
+    offset: u64,
+}
+
+impl<'a> Entries<'a> {
+    fn new(list: &'a [u8]) -> Self {
+        Self {
+            list: Reader::new(list),
+            offset: HEADER,
+        }
+    }
+
+    fn read(&mut self) -> Result<(Id, Entry)> {
+        let list = &mut self.list;
+        let id = list.id()?;
+        let encoding = Encoding::from_byte(list.u8()?)?;
         let entry = Entry {
             encoding,
-            base,
-            offset,
-            len,
-            raw,
+            base: encoding.has_base().then(|| list.id()).transpose()?,
+            offset: self.offset,
+            len: list.narrow()?,
+            raw: list.narrow()?,
         };
-        offset += u64::from(len);
-        entries.push((id, entry));
+        self.offset += u64::from(entry.len);
+        Ok((id, entry))
     }
-    ensure!(offset == end, "index does not match the objects");
-    Ok(entries)
+}
+
+impl Iterator for Entries<'_> {
+    type Item = Result<(Id, Entry)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        (!self.list.is_empty()).then(|| self.read())
+    }
 }
 
 pub struct PackWriter<W> {
     out: W,
     hasher: blake3::Hasher,
     size: u64,
-    entries: Vec<(Id, Entry)>,
+    list: Vec<u8>,
 }
 
 pub struct Sealed<W> {
@@ -156,7 +184,7 @@ impl<W: Write> PackWriter<W> {
             out,
             hasher: blake3::Hasher::new(),
             size: 0,
-            entries: Vec::new(),
+            list: Vec::new(),
         };
         writer.write(MAGIC)?;
         writer.write(&[VERSION])?;
@@ -168,43 +196,37 @@ impl<W: Write> PackWriter<W> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.list.is_empty()
     }
 
     pub fn append(&mut self, id: Id, entry: &Entry, data: &[u8]) -> Result<()> {
-        let entry = Entry {
-            offset: self.size,
-            len: u32::try_from(data.len())?,
-            ..*entry
-        };
+        let len = u32::try_from(data.len())?;
         self.write(data)?;
-        self.entries.push((id, entry));
+        self.list.put_id(&id);
+        self.list.put_u8(entry.encoding as u8);
+        if let Some(base) = &entry.base {
+            self.list.put_id(base);
+        }
+        self.list.put_varint(len.into());
+        self.list.put_varint(entry.raw.into());
         Ok(())
     }
 
     pub fn seal(mut self, sequence: u64) -> Result<Sealed<W>> {
-        let mut index = Vec::with_capacity(self.entries.len() * 40);
-        for (id, entry) in &self.entries {
-            index.put_id(id);
-            index.put_u8(entry.encoding as u8);
-            if let Some(base) = &entry.base {
-                index.put_id(base);
-            }
-            index.put_varint(entry.len.into());
-            index.put_varint(entry.raw.into());
-        }
-        let packed = zstd::bulk::compress(&index, 3)?;
+        let stored = self.size - HEADER;
+        let packed = zstd::bulk::compress(&self.list, 3)?;
         let mut trailer = Vec::with_capacity(TRAILER);
         trailer.put_u64(sequence);
         trailer.put_u32(u32::try_from(packed.len())?);
-        trailer.put_u32(u32::try_from(index.len())?);
+        trailer.put_u32(u32::try_from(self.list.len())?);
         trailer.put_id(&Id::of(&packed));
         trailer.put(MAGIC);
         self.write(&packed)?;
         self.write(&trailer)?;
         let index = PackIndex {
             sequence,
-            entries: self.entries,
+            stored,
+            list: self.list,
         };
         Ok(Sealed {
             out: self.out,
@@ -300,12 +322,13 @@ mod tests {
     fn a_pack_reads_back() {
         let dir = tempfile::tempdir().unwrap();
         let written = sample(dir.path());
-        let read = Pack::open(written.path.clone()).unwrap();
+        let read = Pack::open(&written.path).unwrap();
         assert_eq!(
             (read.id, read.index.sequence, read.size),
             (written.id, 7, written.size)
         );
-        assert_eq!(read.index.entries, written.index.entries);
+        assert!(read.index.entries().eq(written.index.entries()));
+        assert_eq!(read.index.entries().count(), 2);
         assert_eq!(read.id, Id::of(&fs::read(&read.path).unwrap()));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -320,7 +343,7 @@ mod tests {
                 |range: Range<u64>| Ok(data[range.start as usize..range.end as usize].to_vec());
             let tail = PackIndex::tail(pack.size, guess, read).unwrap();
             let index = PackIndex::parse(&tail, pack.size).unwrap();
-            assert_eq!(index.entries, pack.index.entries);
+            assert!(index.entries().eq(pack.index.entries()));
         }
     }
 
@@ -338,13 +361,13 @@ mod tests {
         let good = fs::read(&pack.path).unwrap();
         for len in 0..good.len() {
             fs::write(&pack.path, &good[..len]).unwrap();
-            assert!(Pack::open(pack.path.clone()).is_err());
+            assert!(Pack::open(&pack.path).is_err());
         }
         for at in HEADER as usize + 11..good.len() - TRAILER {
             let mut bad = good.clone();
             bad[at] ^= 1;
             fs::write(&pack.path, &bad).unwrap();
-            assert!(Pack::open(pack.path.clone()).is_err());
+            assert!(Pack::open(&pack.path).is_err());
         }
     }
 }
